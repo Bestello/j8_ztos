@@ -3,10 +3,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SRC="$ROOT/resources/msm8953-mainline/lk2nd"
+SRC="$ROOT/out/sources/lk2nd"
 WORK="$ROOT/out/lk2nd-src"
 DTS_DIR="lk2nd/device/dts/msm8953"
 
+"$ROOT/scripts/fetch-mainline-sources.sh"
 rm -rf "$WORK"
 mkdir -p "$ROOT/out"
 cp -a "$SRC" "$WORK"

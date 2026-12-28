@@ -4,8 +4,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LINUX_REPO="$ROOT/resources/msm8953-mainline/linux"
-BASE_CFG="$ROOT/resources/pmaports/device/community/linux-postmarketos-qcom-msm8953/config-postmarketos-qcom-msm8953.aarch64"
+SOURCES="$ROOT/out/sources"
+LINUX_REPO="$SOURCES/linux"
+BASE_CFG="$SOURCES/pmaports-config-postmarketos-qcom-msm8953.aarch64"
 TAG="v7.1.3-r0"
 SRC="$ROOT/out/linux-$TAG"
 BUILD="$ROOT/out/kernel-build"
@@ -13,12 +14,13 @@ DIST="$ROOT/out/kernel"
 
 MODE="${1:-all}"  # dtb | panel | touch | power | sensors | modules | all
 
+"$ROOT/scripts/fetch-mainline-sources.sh"
 mkdir -p "$ROOT/out" "$DIST"
 
 if [ ! -f "$SRC/Makefile" ]; then
     echo "Exporting $TAG into $SRC ..."
     mkdir -p "$SRC"
-    git -C "$LINUX_REPO" archive "$TAG" | tar -xf - -C "$SRC"
+    git -C "$LINUX_REPO" archive HEAD | tar -xf - -C "$SRC"
 fi
 
 # Overlay J8 AMS604RM01 panel driver & register in Kconfig/Makefile (idempotent)
