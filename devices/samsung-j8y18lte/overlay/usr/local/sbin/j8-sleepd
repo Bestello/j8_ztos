@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Minimal s2idle sleep daemon for SM-J810G (j8y18lte).
+
+Sleeps only when enabled, screen is off for SCREEN_OFF_S, unplugged, no call,
+no running PCM stream, and no inhibit file. Leaves a crash mark while asleep;
+if found at startup, sleeping is automatically disabled.
+"""
+
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE = Path('/var/lib/j8-sleep')
+ENABLED = STATE / 'enabled'
+MARK = STATE / 'sleeping'
+INHIBIT = Path('/run/j8-sleepd/inhibit')
+MODEM_STATUS = Path('/run/ztoscorenetworking/status')
+SCREEN_OFF_S = 15
+POLL_S = 2
+RETRY_S = 15
+
+
+def read(path):
+	try:
+		return Path(path).read_text().strip()
+	except OSError:
+		return ''
+
+
+def screen_off():
+	states = [read(p) for p in Path('/sys/class/drm').glob('card*-*/enabled')]
+	return bool(states) and all(s == 'disabled' for s in states)
+
+
+def plugged():
+	for p in Path('/sys/class/power_supply').iterdir():
+		if read(p / 'type') in ('USB', 'Mains') and read(p / 'online') == '1':
+			return True
+	return False
+
+
+def audio_active():
+	for p in Path('/proc/asound').glob('card*/pcm*/sub*/status'):
+		if 'state: RUNNING' in read(p):
+			return True
+	return False
+
+
+def in_call():
+	for line in read(MODEM_STATUS).splitlines():
+		if line.startswith('call='):
+			return line.split('=', 1)[1] not in ('', 'idle')
+	return False
+
+
+def inhibits():
+	if not INHIBIT.exists():
+		return []
+	return [p.name for p in sorted(INHIBIT.iterdir()) if p.is_file()]
+
+
+def blocker(now_enabled=None, is_off=None, is_plugged=None, is_audio=None, is_call=None, inh=None):
+	if now_enabled is None:
+		now_enabled = ENABLED.exists()
+	if not now_enabled:
+		return 'disabled'
+	if is_off is None:
+		is_off = screen_off()
+	if not is_off:
+		return 'screen-on'
+	if is_plugged is None:
+		is_plugged = plugged()
+	if is_plugged:
+		return 'plugged'
+	if is_call is None:
+		is_call = in_call()
+	if is_call:
+		return 'call'
+	if is_audio is None:
+		is_audio = audio_active()
+	if is_audio:
+		return 'audio'
+	if inh is None:
+		inh = inhibits()
+	if inh:
+		return 'inhibit:' + ','.join(inh)
+	return ''
+
+
+def do_suspend(wake_s=0):
+	STATE.mkdir(parents=True, exist_ok=True)
+	MARK.write_text(f'{int(time.time())}\n')
+	os.sync()
+	t0 = time.monotonic()
+	try:
+		if wake_s > 0:
+			rc = subprocess.run(['rtcwake', '-m', 'freeze', '-s', str(int(wake_s))]).returncode
+			if rc != 0:
+				return rc
+		else:
+			Path('/sys/power/state').write_text('freeze\n')
+		return 0
+	except OSError as e:
+		return e.errno or 1
+	finally:
+		MARK.unlink(missing_ok=True)
+		print(f'j8-sleepd: resumed after {time.monotonic() - t0:.1f}s '
+		      f'(ok={read("/sys/power/suspend_stats/success")} '
+		      f'fail={read("/sys/power/suspend_stats/fail")})', flush=True)
+
+
+def self_test():
+	assert blocker(True, False, False, False, False, []) == 'screen-on'
+	assert blocker(False, True, False, False, False, []) == 'disabled'
+	assert blocker(True, True, True, False, False, []) == 'plugged'
+	assert blocker(True, True, False, True, False, []) == 'audio'
+	assert blocker(True, True, False, False, True, []) == 'call'
+	assert blocker(True, True, False, False, False, ['ssh']) == 'inhibit:ssh'
+	assert blocker(True, True, False, False, False, []) == ''
+	print('self-test ok')
+
+
+def main():
+	args = sys.argv[1:]
+	if args == ['--self-test']:
+		return self_test()
+	STATE.mkdir(parents=True, exist_ok=True)
+	INHIBIT.mkdir(parents=True, exist_ok=True)
+	if args == ['enable']:
+		MARK.unlink(missing_ok=True)
+		ENABLED.write_text('1\n')
+		print('j8-sleepd: enabled')
+		return
+	if args == ['disable']:
+		ENABLED.unlink(missing_ok=True)
+		print('j8-sleepd: disabled')
+		return
+	if args == ['status']:
+		print(f'enabled={ENABLED.exists()} blocker={blocker() or "none"} '
+		      f'ok={read("/sys/power/suspend_stats/success")} '
+		      f'fail={read("/sys/power/suspend_stats/fail")}')
+		return
+	if args and args[0] == 'once':
+		secs = int(args[1]) if len(args) > 1 else 0
+		if not screen_off():
+			sys.exit('j8-sleepd: screen is on; sleep refused')
+		rc = do_suspend(secs)
+		sys.exit(0 if rc == 0 else f'j8-sleepd: suspend failed (rc={rc})')
+
+	if MARK.exists():
+		print('j8-sleepd: crash mark found from previous sleep — disabling', flush=True)
+		ENABLED.unlink(missing_ok=True)
+		MARK.unlink(missing_ok=True)
+
+	print(f'j8-sleepd: started (enabled={ENABLED.exists()})', flush=True)
+	off_since = None
+	next_try = 0.0
+	while True:
+		now = time.monotonic()
+		if screen_off():
+			if off_since is None:
+				off_since = now
+		else:
+			off_since = None
+			next_try = 0.0
+		if off_since is not None and now - off_since >= SCREEN_OFF_S and now >= next_try:
+			why = blocker()
+			if not why:
+				print('j8-sleepd: entering s2idle', flush=True)
+				rc = do_suspend(0)
+				next_try = time.monotonic() + RETRY_S
+				if rc != 0:
+					print(f'j8-sleepd: s2idle failed (rc={rc}), retrying in {RETRY_S}s', flush=True)
+		time.sleep(POLL_S)
+
+
+if __name__ == '__main__':
+	main()

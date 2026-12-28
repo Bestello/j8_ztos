@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""Bridge ModemManager (QMI) to ztOS's /run/ztoscorenetworking interface.
+
+ztOS shell (ztmetro), Settings (ztsettings), Phone (ztphone), and Messages
+(ztmessages) read /run/ztoscorenetworking/status and write commands to the
+FIFO /run/ztoscorenetworking.ctl. On j8y18lte, ModemManager owns the SDM450
+modem over QRTR/QMI instead of S9's ztoscorenetworkingd.
+"""
+
+import errno
+import os
+import stat
+import subprocess
+import sys
+
+MM_BUS = "org.freedesktop.ModemManager1"
+MM_PATH = "/org/freedesktop/ModemManager1"
+MM_MODEM = MM_BUS + ".Modem"
+MM_3GPP = MM_MODEM + ".Modem3gpp"
+MM_VOICE = MM_MODEM + ".Voice"
+MM_SMS = MM_MODEM + ".Messaging"
+MM_CALL = MM_BUS + ".Call"
+
+STATUS_DIR = "/run/ztoscorenetworking"
+STATUS_FILE = STATUS_DIR + "/status"
+CTL_FIFO = "/run/ztoscorenetworking.ctl"
+STATE_DIR = "/var/lib/ztoscorenetworking"
+DATA_WISH = STATE_DIR + "/data_on"
+
+# MM_MODEM_POWER_STATE
+POWER_OFF, POWER_LOW, POWER_ON = 1, 2, 3
+# MM_MODEM_STATE
+STATE_FAILED, STATE_DISABLED, STATE_CONNECTED = -1, 3, 11
+# MM_MODEM_LOCK (ModemManager-enums.h: PIN2=3 and PUK2=5 do not block the SIM)
+LOCK_NONE, LOCK_SIM_PIN, LOCK_SIM_PIN2, LOCK_SIM_PUK, LOCK_SIM_PUK2 = 1, 2, 3, 4, 5
+# MM_CALL_STATE
+CALL_STATES = {
+    1: "dialing",
+    2: "ringing",
+    3: "incoming",
+    4: "active",
+    5: "active",   # held
+    6: "incoming", # waiting
+}
+REG_STATES = {1: "home", 2: "searching", 3: "denied", 5: "roaming"}
+
+
+def tech_label(mask):
+    """Map MM_MODEM_ACCESS_TECHNOLOGY bitmask to ztOS short label."""
+    if mask & (1 << 14):  # LTE
+        return "4G"
+    if mask & ((1 << 12) | (1 << 13)):  # HSPA+ / DC-HSPA+
+        return "H+"
+    if mask & ((1 << 8) | (1 << 9) | (1 << 10)):  # HSDPA / HSUPA / HSPA
+        return "H"
+    if mask & ((1 << 5) | (1 << 6) | (1 << 7)):  # UMTS / CDMA2000 1xEVDO
+        return "3G"
+    if mask & (1 << 4):  # EDGE
+        return "E"
+    if mask & 0x0F:  # POTS/GSM/GPRS
+        return "G"
+    return ""
+
+
+def sim_label(sim_path, lock_state, failed_reason):
+    if not sim_path or sim_path == "/" or failed_reason == 2:
+        return "absent"
+    if lock_state == LOCK_SIM_PIN:
+        return "pin"
+    if lock_state == LOCK_SIM_PUK:
+        return "puk"
+    if lock_state in (0, LOCK_NONE, LOCK_SIM_PIN2, LOCK_SIM_PUK2):
+        return "ready"
+    return "error"
+
+
+def unescape_smse(text):
+    out = []
+    i = 0
+    while i < len(text):
+        if text[i] == "\\" and i + 1 < len(text):
+            nxt = text[i + 1]
+            out.append({"n": "\n", "t": "\t", "\\": "\\"}.get(nxt, nxt))
+            i += 2
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def format_status(st):
+    lines = [
+        f"call_result={st['call_result']}",
+        f"call={st['call']}",
+        f"call_number={st['call_number']}",
+        f"sim={st['sim']}",
+        f"operator={st['operator']}",
+        f"bars={st['bars']}",
+        f"registered={st['registered']}",
+        f"tech={st['tech']}",
+        f"airplane={1 if st['airplane'] else 0}",
+        f"data={1 if st['data'] else 0}",
+        f"data_on={1 if st['data_on'] else 0}",
+        f"ip={st['ip']}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _prop(obj, iface, name, default):
+    proxy = obj.get_interface(iface) if obj else None
+    val = proxy.get_cached_property(name) if proxy else None
+    return val.unpack() if val is not None else default
+
+
+def _ensure_paths():
+    os.makedirs(STATUS_DIR, mode=0o755, exist_ok=True)
+    os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
+    # 99-ztos-compat.conf links these to /run/zrn-modem*; replace symlinks with real nodes.
+    if os.path.islink(STATUS_FILE):
+        os.unlink(STATUS_FILE)
+    try:
+        st = os.lstat(CTL_FIFO)
+        if not stat.S_ISFIFO(st.st_mode):
+            os.unlink(CTL_FIFO)
+            os.mkfifo(CTL_FIFO, 0o666)
+    except FileNotFoundError:
+        os.mkfifo(CTL_FIFO, 0o666)
+    os.chmod(CTL_FIFO, 0o666)
+
+
+def _tell_shell():
+    for uid in range(1000, 1010):
+        path = f"/run/user/{uid}/ztmetro.ctl"
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            os.write(fd, b"modem\n")
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+class Bridge:
+    def __init__(self):
+        from gi.repository import Gio, GLib
+
+        self.Gio = Gio
+        self.GLib = GLib
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.manager = None
+        self.last_text = None
+        self.airplane_wish = None
+        self.no_sim_rf_off = False
+        self.data_on = os.path.exists(DATA_WISH)
+        self.call_result = ""
+        self.ctl_buf = b""
+
+        _ensure_paths()
+        # O_RDWR keeps the FIFO open across writer closes so poll never spins on EOF.
+        self.ctl_fd = os.open(CTL_FIFO, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+        GLib.io_add_watch(self.ctl_fd, GLib.IO_IN, self._on_ctl)
+
+        self._connect_mm()
+        self._sync_no_sim_rf()
+        self.publish()
+        GLib.timeout_add_seconds(5, self._tick)
+
+    def _connect_mm(self):
+        try:
+            self.manager = self.Gio.DBusObjectManagerClient.new_for_bus_sync(
+                self.Gio.BusType.SYSTEM,
+                self.Gio.DBusObjectManagerClientFlags.NONE,
+                MM_BUS, MM_PATH, None, None, None,
+            )
+            self.manager.connect("object-added", lambda *_: (self._sync_no_sim_rf(), self.publish()))
+            self.manager.connect("object-removed", lambda *_: self.publish())
+            self.manager.connect(
+                "interface-proxy-properties-changed", lambda *_: self.publish()
+            )
+        except Exception as exc:
+            print(f"j8-modem-bridge: waiting for ModemManager: {exc}", file=sys.stderr, flush=True)
+            self.manager = None
+
+    def _modem_obj(self):
+        if self.manager is None:
+            return None
+        objs = self.manager.get_objects()
+        return objs[0] if objs else None
+
+    def _call_mm(self, obj_path, iface, method, sig=None, args=None, timeout=15000):
+        params = self.GLib.Variant(sig, args) if sig else None
+        return self.bus.call_sync(
+            MM_BUS, obj_path, iface, method, params, None,
+            self.Gio.DBusCallFlags.NONE, timeout, None,
+        )
+
+    def _get_prop(self, obj_path, iface, name, default):
+        try:
+            res = self.bus.call_sync(
+                MM_BUS, obj_path, "org.freedesktop.DBus.Properties", "Get",
+                self.GLib.Variant("(ss)", (iface, name)), None,
+                self.Gio.DBusCallFlags.NONE, 2000, None,
+            )
+            return res.unpack()[0]
+        except Exception:
+            return default
+
+    def _active_call(self, obj):
+        calls = _prop(obj, MM_VOICE, "Calls", [])
+        for path in calls:
+            cstate = self._get_prop(path, MM_CALL, "State", 0)
+            if cstate in CALL_STATES:
+                number = self._get_prop(path, MM_CALL, "Number", "")
+                return CALL_STATES[cstate], number, path
+        return "idle", "", None
+
+    def _snapshot(self):
+        obj = self._modem_obj()
+        if obj is None:
+            return {
+                "call_result": self.call_result, "call": "idle", "call_number": "",
+                "sim": "absent", "operator": "", "bars": 0, "registered": "none",
+                "tech": "", "airplane": bool(self.airplane_wish),
+                "data": False, "data_on": self.data_on, "ip": "",
+            }
+        state = _prop(obj, MM_MODEM, "State", STATE_FAILED)
+        pstate = _prop(obj, MM_MODEM, "PowerState", POWER_ON)
+        failed = _prop(obj, MM_MODEM, "StateFailedReason", 0)
+        sim_path = _prop(obj, MM_MODEM, "Sim", "/")
+        lock = _prop(obj, MM_MODEM, "UnlockRequired", 0)
+        qual = int(_prop(obj, MM_MODEM, "SignalQuality", (0, False))[0])
+        act = _prop(obj, MM_MODEM, "AccessTechnologies", 0)
+        reg_raw = _prop(obj, MM_3GPP, "RegistrationState", 0)
+        oper = _prop(obj, MM_3GPP, "OperatorName", "")
+
+        reg = REG_STATES.get(reg_raw, "none")
+        sim = sim_label(sim_path, lock, failed)
+        bars = max(0, min(5, round(qual / 20))) if reg in ("home", "roaming") or qual > 0 else 0
+        if sim == "absent":
+            oper, bars, reg = "", 0, "none"
+        if self.airplane_wish is not None:
+            airplane = self.airplane_wish
+        elif self.no_sim_rf_off:
+            airplane = False
+        else:
+            airplane = pstate in (POWER_OFF, POWER_LOW) or state == STATE_DISABLED
+        data = state == STATE_CONNECTED
+        call, call_num, _ = self._active_call(obj)
+        return {
+            "call_result": self.call_result,
+            "call": call,
+            "call_number": call_num,
+            "sim": sim,
+            "operator": oper,
+            "bars": bars,
+            "registered": reg,
+            "tech": tech_label(act) if reg in ("home", "roaming") else "",
+            "airplane": airplane,
+            "data": data,
+            "data_on": self.data_on,
+            "ip": "",
+        }
+
+    def publish(self):
+        text = format_status(self._snapshot())
+        if text == self.last_text:
+            return
+        tmp = STATUS_FILE + ".new"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, STATUS_FILE)
+        self.last_text = text
+        _tell_shell()
+
+    def _sync_no_sim_rf(self):
+        obj = self._modem_obj()
+        if obj is None:
+            self.no_sim_rf_off = False
+            return
+        sim = sim_label(
+            _prop(obj, MM_MODEM, "Sim", "/"),
+            _prop(obj, MM_MODEM, "UnlockRequired", 0),
+            _prop(obj, MM_MODEM, "StateFailedReason", 0),
+        )
+        if sim != "absent":
+            self.no_sim_rf_off = False
+            return
+        if self.airplane_wish is not None:
+            return
+        pstate = _prop(obj, MM_MODEM, "PowerState", POWER_ON)
+        if pstate == POWER_ON:
+            try:
+                self._call_mm(obj.get_object_path(), MM_MODEM, "SetPowerState", "(u)", (POWER_LOW,))
+                print("j8-modem-bridge: no SIM, set modem power state to low", flush=True)
+            except Exception as exc:
+                print(f"j8-modem-bridge: no-SIM power-down failed: {exc}", file=sys.stderr, flush=True)
+                return
+        self.no_sim_rf_off = True
+
+    def _tick(self):
+        if self.manager is None:
+            self._connect_mm()
+        self._sync_no_sim_rf()
+        self.publish()
+        return True
+
+    def _set_airplane(self, on):
+        self.airplane_wish = on
+        self.no_sim_rf_off = False
+        obj = self._modem_obj()
+        if obj is None:
+            self.publish()
+            return
+        path = obj.get_object_path()
+        target = POWER_LOW if on else POWER_ON
+        try:
+            self._call_mm(path, MM_MODEM, "SetPowerState", "(u)", (target,))
+            # Also sync modem enable state when a SIM is present.
+            if _prop(obj, MM_MODEM, "Sim", "/") != "/":
+                self._call_mm(path, MM_MODEM, "Enable", "(b)", (not on,))
+        except Exception as exc:
+            print(f"j8-modem-bridge: airplane {'on' if on else 'off'} failed: {exc}",
+                  file=sys.stderr, flush=True)
+        self.publish()
+
+    def _set_data(self, on):
+        self.data_on = on
+        try:
+            if on:
+                open(DATA_WISH, "w").close()
+            elif os.path.exists(DATA_WISH):
+                os.unlink(DATA_WISH)
+        except OSError:
+            pass
+        obj = self._modem_obj()
+        sim_ready = obj is not None and sim_label(
+            _prop(obj, MM_MODEM, "Sim", "/"),
+            _prop(obj, MM_MODEM, "UnlockRequired", 0),
+            _prop(obj, MM_MODEM, "StateFailedReason", 0),
+        ) == "ready"
+        if sim_ready:
+            action = "connect" if on else "disconnect"
+            try:
+                subprocess.Popen(
+                    ["nmcli", "-w", "10", "device", action, "qrtr0"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
+        self.publish()
+
+    def _on_ctl(self, fd, _cond):
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return True
+            raise
+        if not chunk:
+            return True
+        self.ctl_buf += chunk
+        while b"\n" in self.ctl_buf:
+            raw, self.ctl_buf = self.ctl_buf.split(b"\n", 1)
+            line = raw.decode("utf-8", errors="replace").strip()
+            if line:
+                self._handle_cmd(line)
+        return True
+
+    def _handle_cmd(self, line):
+        parts = line.split(" ", 2)
+        cmd = parts[0]
+        try:
+            if cmd == "airplane" and len(parts) >= 2:
+                self._set_airplane(parts[1] == "on")
+            elif cmd == "data" and len(parts) >= 2:
+                self._set_data(parts[1] == "on")
+            elif cmd == "call" and len(parts) >= 2:
+                obj = self._modem_obj()
+                if obj is None:
+                    return
+                res = self._call_mm(
+                    obj.get_object_path(), MM_VOICE, "CreateCall", "(a{sv})",
+                    ({"number": self.GLib.Variant("s", parts[1])},),
+                )
+                self._call_mm(res.unpack()[0], MM_CALL, "Start")
+                self.publish()
+            elif cmd == "answer":
+                obj = self._modem_obj()
+                if obj is not None:
+                    _, _, cpath = self._active_call(obj)
+                    if cpath:
+                        self._call_mm(cpath, MM_CALL, "Accept")
+                        self.publish()
+            elif cmd == "hangup":
+                obj = self._modem_obj()
+                if obj is not None:
+                    self._call_mm(obj.get_object_path(), MM_VOICE, "HangupAll")
+                    self.publish()
+            elif cmd == "dtmf" and len(parts) >= 2:
+                obj = self._modem_obj()
+                if obj is not None:
+                    _, _, cpath = self._active_call(obj)
+                    if cpath:
+                        self._call_mm(cpath, MM_CALL, "SendDtmf", "(s)", (parts[1][:1],))
+            elif cmd in ("sms", "smse") and len(parts) == 3:
+                obj = self._modem_obj()
+                if obj is None:
+                    return
+                body = unescape_smse(parts[2]) if cmd == "smse" else parts[2]
+                res = self._call_mm(
+                    obj.get_object_path(), MM_SMS, "Create", "(a{sv})",
+                    ({"number": self.GLib.Variant("s", parts[1]),
+                      "text": self.GLib.Variant("s", body)},),
+                )
+                self._call_mm(res.unpack()[0], MM_BUS + ".Sms", "Send", timeout=60000)
+            elif cmd in ("mute", "speaker", "apn"):
+                # shortcut: call audio routing and APN sync deferred until SIM/voice test.
+                print(f"j8-modem-bridge: ignoring '{line}'", file=sys.stderr, flush=True)
+        except Exception as exc:
+            print(f"j8-modem-bridge: command '{line}' failed: {exc}",
+                  file=sys.stderr, flush=True)
+
+
+def _self_test():
+    assert tech_label(1 << 14) == "4G"
+    assert tech_label(1 << 12) == "H+"
+    assert tech_label(1 << 8) == "H"
+    assert tech_label(1 << 5) == "3G"
+    assert tech_label(1 << 4) == "E"
+    assert tech_label(1 << 1) == "G"
+    assert tech_label(0) == ""
+    assert sim_label("/", 0, 2) == "absent"
+    assert sim_label("/org/freedesktop/ModemManager1/SIM/0", LOCK_NONE, 0) == "ready"
+    assert sim_label("/org/freedesktop/ModemManager1/SIM/0", LOCK_SIM_PIN2, 0) == "ready"
+    assert sim_label("/org/freedesktop/ModemManager1/SIM/0", LOCK_SIM_PUK2, 0) == "ready"
+    assert sim_label("/org/freedesktop/ModemManager1/SIM/0", LOCK_SIM_PIN, 0) == "pin"
+    assert sim_label("/org/freedesktop/ModemManager1/SIM/0", LOCK_SIM_PUK, 0) == "puk"
+    assert unescape_smse(r"a\nb\tc\\d") == "a\nb\tc\\d"
+    txt = format_status({
+        "call_result": "", "call": "idle", "call_number": "", "sim": "absent",
+        "operator": "", "bars": 0, "registered": "none", "tech": "",
+        "airplane": False, "data": False, "data_on": False, "ip": "",
+    })
+    assert "sim=absent\n" in txt and "airplane=0\n" in txt and "wifi_bars" not in txt
+    print("self-test OK")
+
+
+if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        _self_test()
+        sys.exit(0)
+    from gi.repository import GLib
+    Bridge()
+    GLib.MainLoop().run()

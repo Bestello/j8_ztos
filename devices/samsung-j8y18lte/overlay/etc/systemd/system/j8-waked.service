@@ -1,0 +1,12 @@
+[Unit]
+Description=Wake ztOS screen on Vol Up press or charger plug (j8y18lte)
+After=local-fs.target systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/j8-waked
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

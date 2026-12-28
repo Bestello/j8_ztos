@@ -1,0 +1,66 @@
+# ztOSIAL manifest: Samsung Galaxy J8 (2018) SM-J810G (j8y18lte), SDM450.
+# Uses generic Linux backends where possible; j8y18lte.py overrides Power1 only
+# to read charging status from sm5708-charger (sm5708-battery omits `status`).
+
+[device]
+codename = "samsung-j8y18lte"
+name = "Samsung Galaxy J8 (2018)"
+form_factor = "phone"
+scale = 1.75
+
+[gsi]
+min = "0.2.0"
+
+[ial.Power1]
+backend = "vendor"
+module = "/vendor/ztos/ial/j8y18lte.py"
+battery = "/sys/class/power_supply/sm5708-battery"
+charger = "/sys/class/power_supply/sm5708-charger"
+current_sign = 1                 # verified live: positive while charging
+current_node = "/sys/class/power_supply/sm5708-battery/current_now"
+
+[ial.Perf1]
+backend = "generic"
+thermal_unit = "millicelsius"
+thermal_marks = [70, 76, 82]
+keep_online = [0]
+hotplug = false                  # symmetric 8x Cortex-A53 SDM450
+
+[ial.Display1]
+backend = "generic"
+
+[ial.Sleep1]
+backend = "generic"
+
+[ial.Sensors1]
+backend = "generic"
+
+[ial.Haptics1]
+backend = "generic"
+
+[ial.Lights1]
+backend = "generic"
+torch = "white:torch"
+
+[ial.Modem1]
+backend = "generic"
+
+[ial.CallAudio1]
+backend = "generic"
+
+[ial.AudioDevice1]
+backend = "generic"
+
+[ial.Accel1]
+backend = "generic"
+
+[ial.Android1]
+backend = "generic"
+
+[android]
+binder = "binderfs"
+gralloc = "gbm"
+memory_budget_mb = 1200
+
+[boot]
+usb_gadget_udc = "7000000.usb"

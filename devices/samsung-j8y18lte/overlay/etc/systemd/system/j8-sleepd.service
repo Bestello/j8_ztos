@@ -1,0 +1,13 @@
+[Unit]
+Description=Minimal s2idle sleep daemon for SM-J810G (j8y18lte)
+After=local-fs.target systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/j8-sleepd
+ExecStopPost=/bin/rm -f /var/lib/j8-sleep/sleeping
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

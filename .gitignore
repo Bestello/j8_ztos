@@ -1,0 +1,15 @@
+# External upstream trees and large binaries (never commit)
+resources/
+out/
+build/
+*.img
+*.img.lz4
+*.tar
+*.tar.md5
+*.zip
+*.bin
+*.mbn
+*.mdt
+*.fw
+__pycache__/
+*.pyc

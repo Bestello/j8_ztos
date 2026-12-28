@@ -1,0 +1,11 @@
+# Extra packages for Samsung Galaxy J8 (j8y18lte) on top of ztOS GSI common.
+# Kernel, modules, and firmware come from out/ (never linux-aarch64).
+
+bluez
+bluez-utils
+i2c-tools
+wireless-regdb
+qrtr-git
+rmtfs-git
+libqmi
+modemmanager

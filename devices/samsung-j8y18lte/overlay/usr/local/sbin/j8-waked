@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Wake ztOS screen on Vol Up press or charger plug (SM-J810G)."""
+
+import errno
+import os
+import selectors
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+EV_KEY = 1
+KEY_VOLUMEUP = 115
+INPUT_EVENT = struct.Struct('llHHi')  # 64-bit struct input_event (24 bytes)
+
+
+def read(path):
+	try:
+		return Path(path).read_text().strip()
+	except OSError:
+		return ''
+
+
+def screen_off():
+	states = [read(p) for p in Path('/sys/class/drm').glob('card*-*/enabled')]
+	return bool(states) and all(s == 'disabled' for s in states)
+
+
+def plugged():
+	for p in Path('/sys/class/power_supply').iterdir():
+		if read(p / 'type') in ('USB', 'Mains') and read(p / 'online') == '1':
+			return True
+	return False
+
+
+def find_gpio_keys():
+	for p in sorted(Path('/sys/class/input').glob('event*/device/name')):
+		if read(p) == 'gpio-keys':
+			return f'/dev/input/{p.parent.parent.name}'
+	return None
+
+
+def wake_shell():
+	if not screen_off():
+		return False
+	woke = False
+	for uid in range(1000, 1010):
+		ctl = f'/run/user/{uid}/ztmetro.ctl'
+		try:
+			fd = os.open(ctl, os.O_WRONLY | os.O_NONBLOCK)
+		except OSError as e:
+			if e.errno in (errno.ENOENT, errno.ENXIO):
+				continue
+			raise
+		try:
+			os.write(fd, b'screen on\n')
+			woke = True
+		except OSError as e:
+			if e.errno not in (errno.EAGAIN, errno.EPIPE):
+				raise
+		finally:
+			os.close(fd)
+	return woke
+
+
+def is_vol_up_press(raw):
+	if len(raw) != INPUT_EVENT.size:
+		return False
+	_, _, etype, code, value = INPUT_EVENT.unpack(raw)
+	return etype == EV_KEY and code == KEY_VOLUMEUP and value == 1
+
+
+def self_test():
+	assert INPUT_EVENT.size == 24
+	assert is_vol_up_press(INPUT_EVENT.pack(0, 0, EV_KEY, KEY_VOLUMEUP, 1))
+	assert not is_vol_up_press(INPUT_EVENT.pack(0, 0, EV_KEY, KEY_VOLUMEUP, 0))
+	assert not is_vol_up_press(INPUT_EVENT.pack(0, 0, EV_KEY, 114, 1))
+	assert not is_vol_up_press(b'short')
+	print('self-test ok')
+
+
+def main():
+	if sys.argv[1:] == ['--self-test']:
+		return self_test()
+
+	evdev = find_gpio_keys()
+	if not evdev:
+		sys.exit('j8-waked: gpio-keys input device not found')
+
+	key_fd = os.open(evdev, os.O_RDONLY | os.O_NONBLOCK)
+	udev = subprocess.Popen(
+		['udevadm', 'monitor', '--udev', '--subsystem-match=power_supply'],
+		stdout=subprocess.PIPE,
+		stderr=subprocess.DEVNULL,
+		bufsize=0,
+	)
+	sel = selectors.DefaultSelector()
+	sel.register(key_fd, selectors.EVENT_READ, 'key')
+	sel.register(udev.stdout, selectors.EVENT_READ, 'udev')
+
+	was_plugged = plugged()
+	print(f'j8-waked: watching {evdev} (Vol Up) and power_supply (plugged={was_plugged})', flush=True)
+
+	while True:
+		for key, _ in sel.select():
+			if key.data == 'key':
+				while True:
+					try:
+						raw = os.read(key_fd, INPUT_EVENT.size)
+					except BlockingIOError:
+						break
+					if not raw:
+						sys.exit('j8-waked: input device closed')
+					if is_vol_up_press(raw) and wake_shell():
+						print('j8-waked: woke screen (Vol Up)', flush=True)
+			else:
+				chunk = os.read(udev.stdout.fileno(), 4096)
+				if not chunk:
+					sys.exit('j8-waked: udevadm exited')
+				now_plugged = plugged()
+				if now_plugged and not was_plugged and wake_shell():
+					print('j8-waked: woke screen (charger plugged)', flush=True)
+				was_plugged = now_plugged
+
+
+if __name__ == '__main__':
+	main()
