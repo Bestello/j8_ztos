@@ -3,7 +3,7 @@
  * Samsung Galaxy J8 (2018) SM-J810G (j8y18lte, SWA INS Rev03)
  * Stage 2A minimal headless base DTS for msm8953-mainline v7.1.3-r0.
  *
- * Verified against live device ce8796d2 and stock boot.img DTB (Rev03).
+ * Verified against live SM-J810G hardware and stock boot.img DTB (Rev03).
  * Stage 2B adds MDSS/DSI0 and the AMS604RM01 OLED panel (lcd_id=0x810000).
  * Stage 2C adds Zinitix BT532 touchscreen on i2c_2 (0x20, IRQ tlmm 59).
  * Stage 2D sets the device-specific Adreno 506 zap-shader firmware path.

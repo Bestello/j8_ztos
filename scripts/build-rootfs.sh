@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEVSRC="$ROOT/devices/samsung-j8y18lte"
 DEVROOT="$ROOT"
-ZTOS_ORIG="$ROOT/resources/ztOS"
+ZTOS_ORIG="${ZTOS_SRC:-$ROOT/resources/ztOS}"
 ZTOS_MIRROR="$ROOT/out/ztos-src"
 R="$ROOT/out/rootfs-tree"
 IMG="$ROOT/out/rootfs.img"

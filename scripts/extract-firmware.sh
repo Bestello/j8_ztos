@@ -4,10 +4,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ZIP="$ROOT/resources/Android Firmwares/Stock Firmware/SM-J810G_2_20230824194010_4v45yk0muz_fac.zip"
-CP_TAR="CP_J810GDDU6CUI1_CP20500620_CL19072876_QB44179030_REV00_user_low_ship_MULTI_CERT.tar.md5"
-BL_TAR="BL_J810GDDU6CWH2_CL19072876_QB69846909_REV00_user_low_ship_MULTI_CERT.tar.md5"
-AP_TAR="AP_J810GDDU6CWH2_CL19072876_QB69846909_REV00_user_low_ship_MULTI_CERT_meta_OS10.tar.md5"
+ZIP="${1:-${FW_ZIP:-}}"
+if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+    echo "Usage: $0 /path/to/SM-J810G-stock-firmware.zip (or set FW_ZIP=...)" >&2
+    exit 1
+fi
+CP_TAR="$(unzip -Z1 "$ZIP" | grep -m1 '^CP_.*\.tar\.md5$')"
+BL_TAR="$(unzip -Z1 "$ZIP" | grep -m1 '^BL_.*\.tar\.md5$')"
+AP_TAR="$(unzip -Z1 "$ZIP" | grep -m1 '^AP_.*\.tar\.md5$')"
 
 TMP="$ROOT/out/fw-tmp"
 FW="$ROOT/out/firmware/qcom/msm8953/samsung/j8y18lte"
