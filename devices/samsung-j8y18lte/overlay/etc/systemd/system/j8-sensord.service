@@ -1,0 +1,12 @@
+[Unit]
+Description=IIO sensor daemon (auto-rotate, auto-brightness, proximity) for SM-J810G (j8y18lte)
+After=local-fs.target systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/j8-sensord
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

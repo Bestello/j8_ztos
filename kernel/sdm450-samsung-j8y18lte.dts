@@ -34,9 +34,12 @@
 		mmc0 = &sdhc_1;
 		mmc1 = &sdhc_2;
 		i2c2 = &i2c_2;
+		i2c3 = &i2c_3;
 		i2c5 = &i2c_5;
 		i2c10 = &i2c_gpio_fg;
 		i2c13 = &i2c_gpio_muic;
+		i2c20 = &cci_i2c0;
+		i2c21 = &cci_i2c1;
 		i2c24 = &i2c_gpio_sensor;
 		i2c25 = &i2c_gpio_prox;
 		serial0 = &uart_0;
@@ -248,11 +251,14 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
-		/* shortcut: mount-matrix omitted until orientation verified on HW (INV-06) */
+		/* Verified live (flat z=+1988, upright y=-2004, left-down x=+1660) & matches stock st,orientation <2 1 1 1 0 1 1 1 2> */
 		accelerometer@1d {
 			compatible = "st,lis2ds12";
 			reg = <0x1d>;
 			interrupts-extended = <&tlmm 42 IRQ_TYPE_EDGE_RISING>;
+			mount-matrix = "1", "0", "0",
+				       "0", "-1", "0",
+				       "0", "0", "1";
 			pinctrl-0 = <&accel_int_default>;
 			pinctrl-names = "default";
 			vdd-supply = <&sensors_vdd>;
@@ -476,6 +482,184 @@
 		enable-active-high;
 		regulator-boot-on;
 		regulator-always-on;
+	};
+
+	vddio_cam: vreg-cam-io-1v8 {
+		compatible = "regulator-fixed";
+		enable-active-high;
+		gpio = <&tlmm 20 GPIO_ACTIVE_HIGH>;
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-name = "cam_vddio";
+		startup-delay-us = <200>;
+	};
+
+	avdd_cam_front: vreg-cam-avdd-2v8 {
+		compatible = "regulator-fixed";
+		enable-active-high;
+		gpio = <&tlmm 21 GPIO_ACTIVE_HIGH>;
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		regulator-name = "cam_avdd_front";
+		startup-delay-us = <200>;
+	};
+
+	vdd_cam_main: vreg-cam-main-vdd-2p8 {
+		compatible = "regulator-fixed";
+		enable-active-high;
+		gpio = <&tlmm 92 GPIO_ACTIVE_HIGH>;
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		regulator-name = "cam_vdd_main";
+		startup-delay-us = <200>;
+	};
+
+	vdd_cam_aux: vreg-cam-aux-io-2p8 {
+		compatible = "regulator-fixed";
+		enable-active-high;
+		gpio = <&tlmm 94 GPIO_ACTIVE_HIGH>;
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		regulator-name = "cam_aux_vddio";
+		startup-delay-us = <200>;
+	};
+
+	vdd_actuator: vreg-cam-lens-2p8 {
+		compatible = "regulator-fixed";
+		enable-active-high;
+		gpio = <&tlmm 89 GPIO_ACTIVE_HIGH>;
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		regulator-name = "cam_lens_vdd";
+		startup-delay-us = <200>;
+	};
+};
+
+&camss {
+	vdda-supply = <&pm8953_s3>;
+	status = "okay";
+
+	ports {
+		port@0 {
+			reg = <0>;
+
+			csiphy0_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&main_cam_ep>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+
+			csiphy1_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&front_cam_ep>;
+			};
+		};
+
+		port@2 {
+			reg = <2>;
+
+			csiphy2_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0 1>;
+				remote-endpoint = <&aux_cam_ep>;
+			};
+		};
+	};
+};
+
+&cci {
+	pinctrl-0 = <&cci0_default>,
+		    <&cci1_default>,
+		    <&camss_mclk0_default>,
+		    <&camss_mclk1_default>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&cci_i2c0 {
+	camera-sensor@10 {
+		compatible = "samsung,s5k3p8sp";
+		reg = <0x10>;
+		clocks = <&gcc GCC_CAMSS_MCLK1_CLK>;
+		clock-frequency = <24000000>;
+		reset-gpios = <&tlmm 129 GPIO_ACTIVE_LOW>;
+		dvdd-supply = <&pm8953_l23>;
+		avdd-supply = <&avdd_cam_front>;
+		vio-supply = <&vddio_cam>;
+		/* shortcut: flash-leds omitted until CONFIG_V4L2_FLASH_LED_CLASS=m is built */
+		rotation = <90>;
+		orientation = <0>;
+
+		port {
+			front_cam_ep: endpoint {
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&csiphy1_ep>;
+			};
+		};
+	};
+
+	camera-sensor@28 {
+		compatible = "hynix,sr556";
+		reg = <0x28>;
+		clocks = <&gcc GCC_CAMSS_MCLK0_CLK>;
+		clock-names = "clk";
+		clock-frequency = <24000000>;
+		reset-gpios = <&tlmm 41 GPIO_ACTIVE_LOW>;
+		dvdd-supply = <&vdd_cam_aux>;
+		avdd-supply = <&vdd_cam_aux>;
+		dovdd-supply = <&vddio_cam>;
+		rotation = <270>;
+		orientation = <1>;
+
+		port {
+			aux_cam_ep: endpoint {
+				data-lanes = <0 1>;
+				remote-endpoint = <&csiphy2_ep>;
+				link-frequencies = /bits/ 64 <437000000>;
+			};
+		};
+	};
+};
+
+&cci_i2c1 {
+	camera-sensor@2d {
+		compatible = "samsung,s5k2p6sx";
+		reg = <0x2d>;
+		clocks = <&gcc GCC_CAMSS_MCLK0_CLK>;
+		clock-frequency = <24000000>;
+		reset-gpios = <&tlmm 40 GPIO_ACTIVE_LOW>;
+		dvdd-supply = <&vdd_cam_main>;
+		avdd-supply = <&vdd_cam_main>;
+		vio-supply = <&vddio_cam>;
+		lens-focus = <&lens_actuator>;
+		/* shortcut: flash-leds omitted until CONFIG_V4L2_FLASH_LED_CLASS=m is built */
+		rotation = <270>;
+		orientation = <1>;
+
+		port {
+			main_cam_ep: endpoint {
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&csiphy0_ep>;
+			};
+		};
+	};
+};
+
+&i2c_3 {
+	clock-frequency = <100000>;
+	status = "okay";
+
+	lens_actuator: camera-lens@c {
+		compatible = "powerlogics,zc535";
+		reg = <0x0c>;
+		dvdd-supply = <&vdd_cam_main>;
+		vdd-supply = <&vdd_actuator>;
+		vio-supply = <&vddio_cam>;
 	};
 };
 

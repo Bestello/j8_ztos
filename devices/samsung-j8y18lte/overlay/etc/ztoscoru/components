@@ -1,0 +1,10 @@
+# ztOSCOR-U on Samsung Galaxy J8 (SM-J810G, j8y18lte).
+# Replaces S9 (starlte) SSP/Cirrus/cbd components with J8 QMI + IIO services.
+# kind|id|argument|title
+unit|rmtfs.service||Remote filesystem (read-only)
+unit|ModemManager.service||ModemManager (QMI)
+unit|j8-modem-bridge.service||J8 modem bridge
+unit|j8-sensord.service||J8 sensors
+unit|j8-waked.service||J8 wake daemon
+unit|j8-sleepd.service||J8 sleep daemon
+session|ztapps||App list

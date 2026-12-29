@@ -40,6 +40,8 @@ done
 # Keeps resources/ztOS/ untouched while preserving out/ztos-src/build/ cache across reruns.
 step "preparing mirror at $ZTOS_MIRROR"
 mkdir -p "$ZTOS_MIRROR/build"
+MIRROR_STALE=0
+cmp -s "$ZTOS_ORIG/VERSION" "$ZTOS_MIRROR/VERSION" || MIRROR_STALE=1
 for entry in "$ZTOS_ORIG"/* "$ZTOS_ORIG"/.[!.]*; do
 	[ -e "$entry" ] || continue
 	name="$(basename "$entry")"
@@ -47,7 +49,7 @@ for entry in "$ZTOS_ORIG"/* "$ZTOS_ORIG"/.[!.]*; do
 	if [ -L "$ZTOS_MIRROR/$name" ]; then
 		rm -f "$ZTOS_MIRROR/$name"
 	fi
-	if [ ! -e "$ZTOS_MIRROR/$name" ] || [ "$name" = "installer" ]; then
+	if [ "$MIRROR_STALE" = 1 ] || [ ! -e "$ZTOS_MIRROR/$name" ] || [ "$name" = "installer" ]; then
 		rm -rf "$ZTOS_MIRROR/$name"
 		if [ "$name" = "prebuilts" ]; then
 			cp -al "$entry" "$ZTOS_MIRROR/$name"

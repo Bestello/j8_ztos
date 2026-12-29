@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Minimal IIO sensor daemon for SM-J810G (j8y18lte).
+
+Replaces the S9 SSP-only ztoscsf-sensord using direct IIO sysfs devices
+(lis2ds12 accelerometer, stk3310 ALS/proximity) while speaking the same
+/run/ztoscsf-sensord.ctl -> /run/user/*/ztmetro.ctl contract.
+"""
+
+import errno
+import math
+import os
+import selectors
+import sys
+import time
+from pathlib import Path
+
+IIO_DIR = Path('/sys/bus/iio/devices')
+CTL_PATH = Path('/run/ztoscsf-sensord.ctl')
+OUT_DIR = Path('/run/ztoscsf-sensors')
+STATE_PATH = Path('/var/lib/j8-sensord/state')
+
+# Rotation constants matching ztoscsf-sensord.c (AOSP WindowOrientationListener)
+ROT_PERIOD_S = 0.05
+TAU_MS = 150.0
+MAX_GAP_MS = 1000
+FLAT_DEG = 80.0
+MAX_TILT = 80.0
+OVERHEAD_ENTER = -40.0
+OVERHEAD_EXIT = -15.0
+TILT_LO = -25.0
+TILT_HI = (70.0, 65.0, 60.0, 65.0)  # 0, 90, 180, 270
+GAP_DEG = 45.0
+SETTLE_MS = 80
+MIN_INTERVAL_MS = 600
+START_SAMPLES = 3
+NEAR_ZERO = 0.10
+
+# Auto-brightness constants matching ztoscsf-sensord.c
+LIGHT_CURVE = ((1, 10), (7, 25), (55, 110), (700, 170), (1400, 250), (2500, 400))
+PANEL_PEAK_NITS = 400.0
+AUTO_FLOOR_L = 18.03
+LIGHT_SMOOTH = 0.35
+LIGHT_STEP = 30
+LIGHT_UP_MS = 4000
+LIGHT_DOWN_MS = 8000
+
+PROX_NEAR_MS = 80
+PROX_FAR_MS = 250
+PROX_BRIGHT_LUX = 1000.0
+
+
+def read_text(path, default=''):
+	try:
+		return Path(path).read_text().strip()
+	except OSError:
+		return default
+
+
+def find_iio(name):
+	for dev in sorted(IIO_DIR.glob('iio:device*')):
+		if read_text(dev / 'name') == name:
+			return dev
+	return None
+
+
+def parse_mount_matrix(text):
+	rows = []
+	for part in text.split(';'):
+		vals = [float(v.strip()) for v in part.split(',') if v.strip()]
+		if len(vals) == 3:
+			rows.append(tuple(vals))
+	if len(rows) == 3:
+		return tuple(rows)
+	return ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+
+
+def apply_matrix(m, v):
+	return (
+		m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+		m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+		m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+	)
+
+
+def screen_on_sysfs():
+	states = [read_text(p) for p in Path('/sys/class/drm').glob('card*-*/enabled')]
+	return not states or any(s == 'enabled' for s in states)
+
+
+def write_shell(line):
+	data = (line if line.endswith('\n') else line + '\n').encode()
+	sent = False
+	for uid in range(1000, 1010):
+		ctl = f'/run/user/{uid}/ztmetro.ctl'
+		try:
+			fd = os.open(ctl, os.O_WRONLY | os.O_NONBLOCK)
+		except OSError as e:
+			if e.errno in (errno.ENOENT, errno.ENXIO):
+				continue
+			continue
+		try:
+			os.write(fd, data)
+			sent = True
+		except OSError:
+			pass
+		finally:
+			os.close(fd)
+	return sent
+
+
+def publish(name, text):
+	try:
+		OUT_DIR.mkdir(parents=True, exist_ok=True)
+		tmp = OUT_DIR / f'.{name}.tmp'
+		tmp.write_text(text)
+		tmp.replace(OUT_DIR / name)
+	except OSError:
+		pass
+
+
+def lux_to_permille(lux):
+	nits = LIGHT_CURVE[0][1]
+	if lux >= LIGHT_CURVE[-1][0]:
+		nits = LIGHT_CURVE[-1][1]
+	elif lux > LIGHT_CURVE[0][0]:
+		for i in range(1, len(LIGHT_CURVE)):
+			lx0, n0 = LIGHT_CURVE[i - 1]
+			lx1, n1 = LIGHT_CURVE[i]
+			if lux <= lx1:
+				t = (math.log10(lux) - math.log10(lx0)) / (math.log10(lx1) - math.log10(lx0))
+				nits = n0 + (n1 - n0) * t
+				break
+	lstar = 116.0 * ((nits / PANEL_PEAK_NITS) ** (1.0 / 3.0)) - 16.0
+	lstar = max(AUTO_FLOOR_L, min(100.0, lstar))
+	return int(round(lstar * 10.0))
+
+
+class Rotator:
+	def __init__(self, allow_180=False):
+		self.allow_180 = allow_180
+		self.reset(full=True)
+
+	def reset(self, full=False):
+		self.seeded = False
+		self.overhead = False
+		self.f = [0.0, 0.0, 0.0]
+		self.t_last = 0
+		self.predicted = None
+		self.predicted_at = 0
+		self.agree = 0
+		if full:
+			self.current = None
+			self.committed_at = -10**12
+			self.first = True
+
+	@staticmethod
+	def _angle_ok(current, cand, angle):
+		d = angle - cand
+		if d > 180.0:
+			d -= 360.0
+		elif d <= -180.0:
+			d += 360.0
+		half = 45.0 - GAP_DEG / 2.0
+		turn = (cand - current) % 360
+		if turn == 0:
+			return abs(d) <= half
+		if turn == 90:
+			return d >= -half
+		if turn == 270:
+			return d <= half
+		return True
+
+	def step(self, t_ms, vec):
+		if vec[0] == 0.0 and vec[1] == 0.0 and vec[2] == 0.0:
+			self.reset(full=False)
+			return None, False
+		if not self.seeded or t_ms < self.t_last or t_ms - self.t_last > MAX_GAP_MS:
+			self.reset(full=False)
+			self.f = list(vec)
+			self.t_last = t_ms
+			self.seeded = True
+			return None, False
+		dt = t_ms - self.t_last
+		alpha = dt / (TAU_MS + dt) if (TAU_MS + dt) > 0 else 1.0
+		for i in range(3):
+			self.f[i] += alpha * (vec[i] - self.f[i])
+		self.t_last = t_ms
+		mag = math.sqrt(self.f[0] ** 2 + self.f[1] ** 2 + self.f[2] ** 2)
+		if mag < NEAR_ZERO:
+			return self._propose(t_ms, None)
+		z = max(-1.0, min(1.0, self.f[2] / mag))
+		tilt = math.degrees(math.asin(z))
+		if tilt <= OVERHEAD_ENTER:
+			self.overhead = True
+		elif tilt >= OVERHEAD_EXIT:
+			self.overhead = False
+		if self.overhead or abs(tilt) > MAX_TILT or tilt >= FLAT_DEG:
+			return self._propose(t_ms, None)
+		angle = math.degrees(math.atan2(self.f[0], self.f[1]))
+		if angle < 0.0:
+			angle += 360.0
+		cand = (int(round(angle / 90.0)) % 4) * 90
+		if cand == 180 and not self.allow_180:
+			return self._propose(t_ms, None)
+		if tilt < TILT_LO or tilt > TILT_HI[cand // 90]:
+			return self._propose(t_ms, None)
+		if self.current is not None and not self._angle_ok(self.current, cand, angle):
+			return self._propose(t_ms, None)
+		return self._propose(t_ms, cand)
+
+	def _propose(self, t_ms, pred):
+		if pred != self.predicted:
+			self.predicted = pred
+			self.predicted_at = t_ms
+			self.agree = 0
+		self.agree += 1
+		if pred is None or pred == self.current:
+			return None, False
+		if t_ms - self.predicted_at < SETTLE_MS:
+			return None, False
+		if self.first and self.agree < START_SAMPLES:
+			return None, False
+		if t_ms - self.committed_at < MIN_INTERVAL_MS:
+			return None, False
+		self.current = pred
+		self.committed_at = t_ms
+		instant = self.first
+		self.first = False
+		return pred, instant
+
+
+def load_state():
+	st = {'rotation': False, 'auto': False}
+	for line in read_text(STATE_PATH).splitlines():
+		if '=' in line:
+			k, v = line.split('=', 1)
+			if k in st:
+				st[k] = v == '1'
+	return st
+
+
+def save_state(st):
+	try:
+		STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+		tmp = STATE_PATH.with_suffix('.tmp')
+		tmp.write_text(f"rotation={int(st['rotation'])}\nauto={int(st['auto'])}\n")
+		tmp.replace(STATE_PATH)
+	except OSError:
+		pass
+
+
+def self_test():
+	m = parse_mount_matrix('1, 0, 0; 0, -1, 0; 0, 0, 1')
+	assert apply_matrix(m, (-144, -2004, 592)) == (-144.0, 2004.0, 592.0)
+	assert apply_matrix(m, (1660, -180, 1144)) == (1660.0, 180.0, 1144.0)
+	r = Rotator()
+	got = []
+	for i in range(10):
+		o, inst = r.step(i * 50, apply_matrix(m, (0, -1.0, 0.2)))
+		if o is not None:
+			got.append((o, inst))
+	assert got == [(0, True)], got
+	# Rotate left-down (right edge up -> x = +1 -> 90 deg)
+	got = []
+	for i in range(10, 40):
+		o, inst = r.step(i * 50, apply_matrix(m, (1.0, 0.0, 0.2)))
+		if o is not None:
+			got.append((o, inst))
+	assert got == [(90, False)], got
+	# Upside down (180) blocked
+	got = []
+	for i in range(40, 70):
+		o, _ = r.step(i * 50, apply_matrix(m, (0.0, 1.0, 0.2)))
+		if o is not None:
+			got.append(o)
+	assert got == [], got
+	assert 180 <= lux_to_permille(0) <= 200
+	assert lux_to_permille(2500) == 1000
+	print('self-test ok')
+
+
+def main():
+	if sys.argv[1:] == ['--self-test']:
+		return self_test()
+
+	accel = find_iio('lis2ds12')
+	als = find_iio('stk3310')
+	matrix = parse_mount_matrix(read_text(accel / 'mount_matrix')) if accel else parse_mount_matrix('')
+	near_level = int(read_text(als / 'in_proximity_nearlevel', '17') or 17) if als else 17
+	als_scale = float(read_text(als / 'in_illuminance_scale', '0.1') or 0.1) if als else 0.1
+
+	if CTL_PATH.exists() and not CTL_PATH.is_fifo():
+		CTL_PATH.unlink()
+	if not CTL_PATH.exists():
+		os.mkfifo(CTL_PATH, 0o666)
+	os.chmod(CTL_PATH, 0o666)
+
+	ctl_fd = os.open(CTL_PATH, os.O_RDWR | os.O_NONBLOCK)
+	sel = selectors.DefaultSelector()
+	sel.register(ctl_fd, selectors.EVENT_READ)
+
+	state = load_state()
+	screen_on = screen_on_sysfs()
+	call_on = False
+	rot = Rotator()
+	lux_smooth = None
+	light_goal = None
+	light_way = 0
+	light_since = 0
+	prox_sent = None
+	prox_pend = None
+	prox_since = 0
+	last_als = 0
+
+	buf = b''
+	print(
+		f"j8-sensord: accel={accel} als={als} rotation={int(state['rotation'])} "
+		f"auto={int(state['auto'])} near_level={near_level}",
+		flush=True,
+	)
+
+	def handle_cmd(cmd):
+		nonlocal screen_on, call_on, light_goal, light_way, prox_sent, prox_pend
+		if cmd == 'screen on':
+			screen_on = True
+			rot.reset(full=True)
+			light_goal = None
+		elif cmd == 'screen off':
+			screen_on = False
+			rot.reset(full=True)
+		elif cmd in ('rotation on', 'rotation off'):
+			state['rotation'] = cmd == 'rotation on'
+			save_state(state)
+			rot.reset(full=True)
+		elif cmd in ('auto on', 'auto off'):
+			state['auto'] = cmd == 'auto on'
+			save_state(state)
+			light_goal = None
+			light_way = 0
+		elif cmd in ('call on', 'call off'):
+			call_on = cmd == 'call on'
+			prox_sent = None
+			prox_pend = None
+
+	while True:
+		active_rot = screen_on and state['rotation'] and accel is not None
+		active_als = screen_on and state['auto'] and als is not None
+		active_prox = call_on and als is not None
+		timeout = ROT_PERIOD_S if (active_rot or active_prox) else (1.0 if active_als else None)
+
+		events = sel.select(timeout=timeout)
+		for _key, _mask in events:
+			try:
+				chunk = os.read(ctl_fd, 4096)
+			except BlockingIOError:
+				chunk = b''
+			if chunk:
+				buf += chunk
+				while b'\n' in buf:
+					line, buf = buf.split(b'\n', 1)
+					cmd = line.decode('utf-8', 'ignore').strip()
+					if cmd:
+						handle_cmd(cmd)
+
+		now_ms = int(time.monotonic() * 1000)
+
+		if screen_on and state['rotation'] and accel is not None:
+			try:
+				raw = (
+					float(read_text(accel / 'in_accel_x_raw', '0') or 0),
+					float(read_text(accel / 'in_accel_y_raw', '0') or 0),
+					float(read_text(accel / 'in_accel_z_raw', '0') or 0),
+				)
+				vec = apply_matrix(matrix, raw)
+				o, inst = rot.step(now_ms, vec)
+				if o is not None:
+					suffix = ' instant' if inst else ''
+					write_shell(f'orientation {o}{suffix}')
+					publish('orientation', f'{o}\n')
+			except (OSError, ValueError):
+				pass
+
+		if call_on and als is not None:
+			try:
+				prox_raw = int(read_text(als / 'in_proximity_raw', '0') or 0)
+				lux_now = float(read_text(als / 'in_illuminance_raw', '0') or 0) * als_scale
+				want = prox_raw >= near_level and lux_now < PROX_BRIGHT_LUX
+				if want != prox_sent:
+					if want != prox_pend:
+						prox_pend = want
+						prox_since = now_ms
+					hold = PROX_NEAR_MS if want else PROX_FAR_MS
+					if now_ms - prox_since >= hold:
+						if write_shell('proximity near' if want else 'proximity far'):
+							prox_sent = want
+				else:
+					prox_pend = want
+			except (OSError, ValueError):
+				pass
+
+		if screen_on and state['auto'] and als is not None and now_ms - last_als >= 1000:
+			last_als = now_ms
+			try:
+				lux = max(0.0, float(read_text(als / 'in_illuminance_raw', '0') or 0) * als_scale)
+				lg = math.log10(lux + 1.0)
+				lux_smooth = lg if lux_smooth is None else lux_smooth * (1.0 - LIGHT_SMOOTH) + lg * LIGHT_SMOOTH
+				target = lux_to_permille(10.0 ** lux_smooth - 1.0)
+				if light_goal is None:
+					light_way = 0
+					if write_shell(f'brightness-auto {target}'):
+						light_goal = target
+				else:
+					way = 0 if abs(target - light_goal) < LIGHT_STEP else (1 if target > light_goal else -1)
+					if way != light_way:
+						light_way = way
+						light_since = now_ms
+					if way != 0 and now_ms - light_since >= (LIGHT_UP_MS if way > 0 else LIGHT_DOWN_MS):
+						light_way = 0
+						if write_shell(f'brightness-auto {target}'):
+							light_goal = target
+			except (OSError, ValueError):
+				pass
+
+
+if __name__ == '__main__':
+	main()

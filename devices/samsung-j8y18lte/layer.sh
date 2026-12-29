@@ -8,14 +8,15 @@ install -d "$R/vendor/ztos"
 cp -a "$DEVSRC/vendor/ztos/." "$R/vendor/ztos/"
 
 cp -a "$DEVSRC/overlay/." "$R/"
-chown -R 0:0 "$R/vendor" "$R/etc/systemd" "$R/etc/NetworkManager" \
-	"$R/usr/local/sbin" "$R/usr/share/alsa/ucm2" "$R/etc/fstab" "$R/etc/ztos" "$R/etc/sudoers.d"
+chown -R 0:0 "$R/vendor" "$R/etc/systemd" "$R/etc/NetworkManager" "$R/etc/wireplumber" \
+	"$R/etc/ztoscoru" "$R/usr/local/sbin" "$R/usr/share/alsa/ucm2" "$R/etc/fstab" "$R/etc/ztos" "$R/etc/sudoers.d"
 chmod 750 "$R/etc/sudoers.d"
-chmod 755 "$R/usr/local/sbin/zboot-usb-gadget" "$R/usr/local/sbin/j8-modem-bridge" "$R/usr/local/sbin/j8-waked" "$R/usr/local/sbin/j8-sleepd"
+chmod 755 "$R/usr/local/sbin/zboot-usb-gadget" "$R/usr/local/sbin/j8-modem-bridge" "$R/usr/local/sbin/j8-waked" "$R/usr/local/sbin/j8-sleepd" "$R/usr/local/sbin/j8-sensord"
 chmod 644 "$R/etc/systemd/system/zboot-usb-gadget.service" \
 	"$R/etc/systemd/system/j8-modem-bridge.service" \
 	"$R/etc/systemd/system/j8-waked.service" \
 	"$R/etc/systemd/system/j8-sleepd.service" \
+	"$R/etc/systemd/system/j8-sensord.service" \
 	"$R/etc/systemd/network/10-zboot-usb.network" \
 	"$R/etc/NetworkManager/conf.d/10-zboot.conf"
 
@@ -56,4 +57,28 @@ if [ -d "$DEVROOT/out/modules/lib/modules" ]; then
 	done
 fi
 
-DEVICE_UNITS="zboot-usb-gadget systemd-networkd bluetooth rmtfs ModemManager j8-modem-bridge j8-waked j8-sleepd"
+# Apply the J8 libcamerasrc patch to /usr/src/ztmetro and rebuild ztcamera.
+if [ -f "$DEVSRC/ztcamera-libcamera.patch" ] && [ -f "$R/usr/src/ztmetro/camera/ztcamera.c" ]; then
+	if ! grep -q "SRC_PIPE" "$R/usr/src/ztmetro/camera/ztcamera.c"; then
+		step "patching and rebuilding ztcamera for libcamerasrc"
+		cp "$DEVSRC/ztcamera-libcamera.patch" "$R/tmp/ztcamera-libcamera.patch"
+		ch sh -c 'set -e; cd /usr/src/ztmetro && patch -p1 < /tmp/ztcamera-libcamera.patch && make camera/ztcamera && install -m 0755 camera/ztcamera /usr/local/bin/ztcamera && rm -f camera/ztcamera'
+		rm -f "$R/tmp/ztcamera-libcamera.patch"
+	fi
+fi
+
+# Install locally built patched ipa_soft_simple.so (from libcamera-j8y18lte-helpers.patch).
+# Rebuild against Arch libcamera (v0.7.2): apply libcamera-j8y18lte-helpers.patch,
+# build with meson/ninja (-Dpipelines=simple -Dipas=simple), and copy ipa_soft_simple.so to out/camera/.
+if [ -f "$DEVROOT/out/camera/ipa_soft_simple.so" ] && [ -d "$R/usr/lib/libcamera/ipa" ]; then
+	step "installing patched libcamera ipa_soft_simple.so"
+	if [ -f "$R/usr/lib/libcamera/ipa/ipa_soft_simple.so" ] && [ ! -f "$R/usr/lib/libcamera/ipa/ipa_soft_simple.so.orig" ]; then
+		cp -a "$R/usr/lib/libcamera/ipa/ipa_soft_simple.so" "$R/usr/lib/libcamera/ipa/ipa_soft_simple.so.orig"
+	fi
+	install -m 0755 "$DEVROOT/out/camera/ipa_soft_simple.so" "$R/usr/lib/libcamera/ipa/ipa_soft_simple.so"
+	chown 0:0 "$R/usr/lib/libcamera/ipa/ipa_soft_simple.so"
+else
+	echo "NOTE: out/camera/ipa_soft_simple.so missing — cameras will be underexposed until built with devices/samsung-j8y18lte/libcamera-j8y18lte-helpers.patch" >&2
+fi
+
+DEVICE_UNITS="zboot-usb-gadget systemd-networkd bluetooth rmtfs ModemManager j8-modem-bridge j8-waked j8-sleepd j8-sensord"

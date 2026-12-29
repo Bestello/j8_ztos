@@ -1,0 +1,48 @@
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 9457d62..3fb5a87 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -851,6 +851,43 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("vd56g3", CameraSensorHelperVd56g3)
+ 
++
++class CameraSensorHelperS5k2p6sx : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperS5k2p6sx()
++	{
++		/* Verified from SM-J810G vendor libmmcamera_s5k2p6sx.so: gain = again / 32. */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("s5k2p6sx", CameraSensorHelperS5k2p6sx)
++
++class CameraSensorHelperS5k3p8sp : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperS5k3p8sp()
++	{
++		/* Same Samsung S5K 0x0204 gain register (32..512 => 1x..16x) as s5k2p6sx. */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("s5k3p8sp", CameraSensorHelperS5k3p8sp)
++
++class CameraSensorHelperSr556 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperSr556()
++	{
++		/* Hynix Hi-556 derivative (0..240 => 1x..16x: (16 + code) / 16). */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 1, 16, 0, 16 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("sr556", CameraSensorHelperSr556)
++
+ #endif /* __DOXYGEN__ */
+ 
+ } /* namespace ipa */

@@ -9,3 +9,6 @@ qrtr-git
 rmtfs-git
 libqmi
 modemmanager
+gstreamer
+gst-plugins-good
+gst-plugin-libcamera
