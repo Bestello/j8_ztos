@@ -25,50 +25,6 @@ This repository contains only the J8 device layer, kernel DTS/patches, `lk2nd` D
 | Notification LED | N/A | No hardware RGB LED (front selfie flash only) |
 | GPS / Waydroid | Untested | |
 
-## Build
-
-### 1. Fetch pinned mainline sources
-
-```sh
-scripts/fetch-mainline-sources.sh
-```
-
-Downloads Linux `v7.1.3-r0` (`7213855948c70fd165356526f1de1c3b6bf4d554`), `lk2nd` (`cf45aefd22d744b2bf9b39455afae697ce430063`), and the pinned `pmaports` base kernel config under `out/sources/` (SHA-256 verified).
-
-### 2. Build `lk2nd` and kernel
-
-Prerequisites: `git`, `curl`, `make`, LLVM/Clang (`aarch64`), `arm-none-eabi-gcc`, `fastboot`, `unzip`, `lz4`, `7z`, `python3`.
-
-```sh
-lk2nd/build-lk2nd.sh
-kernel/build-kernel.sh
-```
-
-These scripts build locally under `out/` and do not flash a device.
-
-### 3. Extract proprietary firmware from your own stock zip
-
-```sh
-scripts/extract-firmware.sh /path/to/SM-J810G-stock-firmware.zip
-```
-
-Extracts `modem`, `adsp`, `venus`, `wcnss`, `a506_zap`, `a530_*`, and `Tfa9896.cnt` into `out/firmware/`. Never commit extracted blobs.
-
-### 4. Camera patches
-
-- **`devices/samsung-j8y18lte/ztcamera-libcamera.patch`** — automatically applied and rebuilt into `/usr/local/bin/ztcamera` by `layer.sh`. Uses `gst-launch-1.0 libcamerasrc` directly because `pipewire-libcamera` hits a `libcamera 0.7.2` `pipeline_handler.cpp:398` assertion on `s5k3p8sp` `stop()` that crashes WirePlumber.
-- **`devices/samsung-j8y18lte/libcamera-j8y18lte-helpers.patch`** — adds `CameraSensorHelper` gain/black-level mappings for `s5k2p6sx`, `s5k3p8sp`, and `sr556` (from `vendor/lib/libmmcamera_s5k2p6sx.so`). Apply to `libcamera v0.7.2`, build with `meson`/`ninja` (`-Dpipelines=simple -Dipas=simple`), and place the resulting `ipa_soft_simple.so` at `out/camera/ipa_soft_simple.so` before running `build-rootfs.sh`.
-
-### 5. Build ztOS rootfs
-
-Run inside a rootful Arch Linux container/distrobox with `qemu-aarch64` `binfmt_misc` enabled and a local checkout of `Zerone-Laboratories/ztOS`:
-
-```sh
-ZTOS_SRC=/path/to/ztOS sudo bash scripts/build-rootfs.sh
-```
-
-Outputs `out/rootfs.img` (`LABEL=ztos-j8y18lte`). It does not flash anything.
-
 ## Prebuilt Images (`0.2.3-BETA-1.3`)
 
 Download from [SourceForge — `0.2.3-BETA-1.3`](https://sourceforge.net/projects/ztos-port-sm-j810g-j8y18lte/files/0.2.3-BETA-1.3/).
@@ -193,3 +149,47 @@ Hold **`Vol Down`** while powering on/rebooting to enter `lk2nd` fastboot. If `f
 - **VoLTE / IMS:** not supported (`MPSS.TA.3.0.c7-00058-8953_GEN_PACK-1` exposes no QMI `IMSA`/`IMSS`/`IMSP` services).
 - **Browsers / Mesa `26.3.3` on Adreno 506:** `glBlitFramebuffer` on `MSAA4+D24S8` FBOs hangs in `freedreno_gmem.c` `layout_gmem()` (`FD_MESA_DEBUG=nobin` still hangs). `layer.sh` scopes `FD_MESA_DEBUG=sysmem` to `superscan` and `angelfish` only so browsers load cleanly while keeping GMEM enabled elsewhere.
 - **Updates:** `pacman -Syu` will overwrite the patched `/usr/local/bin/ztcamera` and `/usr/lib/libcamera/ipa/ipa_soft_simple.so` unless re-installed or held in `IgnorePkg`.
+
+## Build from Source
+
+### 1. Fetch pinned mainline sources
+
+```sh
+scripts/fetch-mainline-sources.sh
+```
+
+Downloads Linux `v7.1.3-r0` (`7213855948c70fd165356526f1de1c3b6bf4d554`), `lk2nd` (`cf45aefd22d744b2bf9b39455afae697ce430063`), and the pinned `pmaports` base kernel config under `out/sources/` (SHA-256 verified).
+
+### 2. Build `lk2nd` and kernel
+
+Prerequisites: `git`, `curl`, `make`, LLVM/Clang (`aarch64`), `arm-none-eabi-gcc`, `fastboot`, `unzip`, `lz4`, `7z`, `python3`.
+
+```sh
+lk2nd/build-lk2nd.sh
+kernel/build-kernel.sh
+```
+
+These scripts build locally under `out/` and do not flash a device.
+
+### 3. Extract proprietary firmware from your own stock zip
+
+```sh
+scripts/extract-firmware.sh /path/to/SM-J810G-stock-firmware.zip
+```
+
+Extracts `modem`, `adsp`, `venus`, `wcnss`, `a506_zap`, `a530_*`, and `Tfa9896.cnt` into `out/firmware/`. Never commit extracted blobs.
+
+### 4. Camera patches
+
+- **`devices/samsung-j8y18lte/ztcamera-libcamera.patch`** — automatically applied and rebuilt into `/usr/local/bin/ztcamera` by `layer.sh`. Uses `gst-launch-1.0 libcamerasrc` directly because `pipewire-libcamera` hits a `libcamera 0.7.2` `pipeline_handler.cpp:398` assertion on `s5k3p8sp` `stop()` that crashes WirePlumber.
+- **`devices/samsung-j8y18lte/libcamera-j8y18lte-helpers.patch`** — adds `CameraSensorHelper` gain/black-level mappings for `s5k2p6sx`, `s5k3p8sp`, and `sr556` (from `vendor/lib/libmmcamera_s5k2p6sx.so`). Apply to `libcamera v0.7.2`, build with `meson`/`ninja` (`-Dpipelines=simple -Dipas=simple`), and place the resulting `ipa_soft_simple.so` at `out/camera/ipa_soft_simple.so` before running `build-rootfs.sh`.
+
+### 5. Build ztOS rootfs
+
+Run inside a rootful Arch Linux container/distrobox with `qemu-aarch64` `binfmt_misc` enabled and a local checkout of `Zerone-Laboratories/ztOS`:
+
+```sh
+ZTOS_SRC=/path/to/ztOS sudo bash scripts/build-rootfs.sh
+```
+
+Outputs `out/rootfs.img` (`LABEL=ztos-j8y18lte`). It does not flash anything.
