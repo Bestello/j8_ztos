@@ -81,4 +81,14 @@ else
 	echo "NOTE: out/camera/ipa_soft_simple.so missing — cameras will be underexposed until built with devices/samsung-j8y18lte/libcamera-j8y18lte-helpers.patch" >&2
 fi
 
+# Work around Mesa 26.3.3 Adreno 506 infinite loop in freedreno GMEM layout (MSAA4+D24S8 glBlitFramebuffer).
+# Scoped to browsers only so ztmetro, ztcamera, and 3D apps keep full GMEM speed (~2x faster).
+if [ -f "$R/usr/local/share/applications/superscan.desktop" ]; then
+	sed -i 's|^Exec=superscan$|Exec=env FD_MESA_DEBUG=sysmem superscan|' "$R/usr/local/share/applications/superscan.desktop"
+fi
+install -Dm755 /dev/stdin "$R/usr/local/bin/angelfish" <<'WRAP'
+#!/bin/sh
+exec env FD_MESA_DEBUG=sysmem /usr/bin/angelfish "$@"
+WRAP
+
 DEVICE_UNITS="zboot-usb-gadget systemd-networkd bluetooth rmtfs ModemManager j8-modem-bridge j8-waked j8-sleepd j8-sensord"

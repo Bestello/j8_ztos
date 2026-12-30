@@ -77,4 +77,5 @@ Outputs `out/rootfs.img` (`LABEL=ztos-j8y18lte`). It does not flash anything.
 - **Power button quirk:** the test unit has a broken physical power button, so `Volume Down` (`&pm8953_resin`) is mapped to `KEY_POWER` with `panic=10 oops=panic`.
 - **Auto-rotate:** `ztmetro` defaults `rotation_enabled = false`; add `rotation = on` to `~/.config/ztmetro/config` and run `pkill -HUP -x ztmetro`.
 - **VoLTE / IMS:** not supported (`MPSS.TA.3.0.c7-00058-8953_GEN_PACK-1` exposes no QMI `IMSA`/`IMSS`/`IMSP` services).
+- **Browsers / Mesa `26.3.3` on Adreno 506:** `glBlitFramebuffer` on `MSAA4+D24S8` FBOs hangs in `freedreno_gmem.c` `layout_gmem()` (`FD_MESA_DEBUG=nobin` still hangs). `layer.sh` scopes `FD_MESA_DEBUG=sysmem` to `superscan` and `angelfish` only so browsers load cleanly while keeping GMEM enabled elsewhere.
 - **Updates:** `pacman -Syu` will overwrite the patched `/usr/local/bin/ztcamera` and `/usr/lib/libcamera/ipa/ipa_soft_simple.so` unless re-installed or held in `IgnorePkg`.
