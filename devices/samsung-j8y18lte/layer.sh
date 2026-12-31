@@ -9,7 +9,7 @@ cp -a "$DEVSRC/vendor/ztos/." "$R/vendor/ztos/"
 
 cp -a "$DEVSRC/overlay/." "$R/"
 chown -R 0:0 "$R/vendor" "$R/etc/systemd" "$R/etc/NetworkManager" "$R/etc/wireplumber" \
-	"$R/etc/ztoscoru" "$R/usr/local/sbin" "$R/usr/share/alsa/ucm2" "$R/etc/fstab" "$R/etc/ztos" "$R/etc/sudoers.d"
+	"$R/etc/ztoscoru" "$R/etc/skel" "$R/usr/local/sbin" "$R/usr/share/alsa/ucm2" "$R/etc/fstab" "$R/etc/ztos" "$R/etc/sudoers.d"
 chmod 750 "$R/etc/sudoers.d"
 chmod 755 "$R/usr/local/sbin/zboot-usb-gadget" "$R/usr/local/sbin/j8-modem-bridge" "$R/usr/local/sbin/j8-waked" "$R/usr/local/sbin/j8-sleepd" "$R/usr/local/sbin/j8-sensord"
 chmod 644 "$R/etc/systemd/system/zboot-usb-gadget.service" \
