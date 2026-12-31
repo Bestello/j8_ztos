@@ -18,7 +18,8 @@ chmod 644 "$R/etc/systemd/system/zboot-usb-gadget.service" \
 	"$R/etc/systemd/system/j8-sleepd.service" \
 	"$R/etc/systemd/system/j8-sensord.service" \
 	"$R/etc/systemd/network/10-zboot-usb.network" \
-	"$R/etc/NetworkManager/conf.d/10-zboot.conf"
+	"$R/etc/NetworkManager/conf.d/10-zboot.conf" \
+	"$R/etc/NetworkManager/conf.d/20-wifi-powersave.conf"
 
 # Keep systemd-networkd scoped to usb0 (10-zboot-usb.network) so it never fights NetworkManager.
 rm -f "$R/etc/systemd/network/20-wlan.network" \
@@ -91,4 +92,4 @@ install -Dm755 /dev/stdin "$R/usr/local/bin/angelfish" <<'WRAP'
 exec env FD_MESA_DEBUG=sysmem /usr/bin/angelfish "$@"
 WRAP
 
-DEVICE_UNITS="zboot-usb-gadget systemd-networkd bluetooth rmtfs ModemManager j8-modem-bridge j8-waked j8-sleepd j8-sensord"
+DEVICE_UNITS="zboot-usb-gadget systemd-networkd systemd-timesyncd bluetooth rmtfs ModemManager j8-modem-bridge j8-waked j8-sleepd j8-sensord"
