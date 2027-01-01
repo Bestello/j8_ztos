@@ -39,7 +39,7 @@
  } src = { .kind = SRC_SCENE, .w = FRAME_W, .h = FRAME_H, .rate = 15, .fd = -1 };
  
  static struct {
-@@ -253,8 +262,144 @@
+@@ -253,8 +262,146 @@
  	src.rev++;
  }
  
@@ -53,6 +53,7 @@
 +	{ "rear aux 5MP",   "/base/soc@0/cci@1b0c000/i2c-bus@0/camera-sensor@28", "90r" },
 +};
 +static int pipe_want;
++static bool pipe_paused, pipe_seen_active;
 +
 +static void pipe_close(void) {
 +	if (src.pipe_pid <= 0) {
@@ -181,10 +182,11 @@
  static void source_stop(void) {
  	raw_close();
 +	pipe_close();
++	pipe_paused = false;
  	if (src.fd >= 0) {
  		zmc_watch_fd(src.fd, NULL, NULL);
  		if (src.nbuf) {
-@@ -388,6 +533,14 @@
+@@ -388,6 +535,14 @@
  		note("%s", raw.cam == RAW_IR ? "IR camera: the sensor does not answer yet"
  			: "no camera driver (" RAW_DEV ")");
  		/* fall through */
@@ -199,7 +201,7 @@
  	case SRC_V4L2:
  		if (device_path && v4l2_open(device_path)) {
  			src.kind = SRC_V4L2;
-@@ -1500,6 +1653,9 @@
+@@ -1500,6 +1655,9 @@
  	if (src.kind == SRC_SCENE && !replay_path && !device_path && access(RAW_DEV, F_OK) == 0) {
  		raw.cam = RAW_REAR;
  		source_start(SRC_RAW);
@@ -209,7 +211,7 @@
  	} else if (src.kind == SRC_SCENE) {
  		if (replay_path) {
  			source_start(SRC_REPLAY);
-@@ -1537,6 +1693,12 @@
+@@ -1537,6 +1695,12 @@
  
  static void facing_toggle(void) {
  	static bool ir_parked;	/* IR has no picture yet: the test scene shows, the next tap is rear */
@@ -222,7 +224,7 @@
  	if (src.kind == SRC_RAW || ir_parked) {
  		/* rear, front, IR, each from the one before */
  		raw.cam = ir_parked ? RAW_REAR : raw.cam == RAW_REAR ? RAW_FRONT : RAW_IR;
-@@ -1741,6 +1903,10 @@
+@@ -1741,6 +1905,10 @@
  		if (!off) {
  			if (src.kind == SRC_RAW) {
  				aperture_toggle();
@@ -233,7 +235,31 @@
  			} else {
  				source_cycle();
  			}
-@@ -1906,7 +2072,8 @@
+@@ -1796,6 +1964,23 @@
+ static void tick(void) {
+ 	uint32_t now = zmc_now_ms();
+ 	static uint32_t last_scene;
++	if (src.kind == SRC_PIPE) {
++		if (zmc.active) {
++			pipe_seen_active = true;
++			if (pipe_paused) {
++				pipe_paused = false;
++				if (pipe_open(pipe_want)) {
++					zmc_watch_fd(src.fd, pipe_ready, NULL);
++				}
++			}
++		} else if (pipe_seen_active && !ui.recording) {
++			if (src.pipe_pid > 0) {
++				pipe_close();
++				pipe_paused = true;
++			}
++			return;
++		}
++	}
+ 	if (ui.dial >= 0 && !ui.dial_closing) {
+ 		ui.dial_anim = fmin(1, ui.dial_anim + 0.16);
+ 	} else if (ui.dial_closing) {
+@@ -1906,7 +2091,8 @@
  	roll_scan();
  	thumb_load();
  	source_start(device_path ? SRC_V4L2 : replay_path ? SRC_REPLAY :
@@ -243,7 +269,7 @@
  	if (src.kind == SRC_SCENE) {
  		snprintf(src.name, sizeof(src.name), "test scene 640x480");
  	}
-@@ -2015,7 +2182,9 @@
+@@ -2015,7 +2201,9 @@
  		if (dial_arg < -1 || dial_arg >= N_CONTROLS) return 2;
  		return render_png(out_png, dial_arg);
  	}
