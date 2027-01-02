@@ -222,13 +222,25 @@
 		};
 	};
 
+	fingerprint {
+		compatible = "egistec,et516-secure";
+		reset-gpios = <&tlmm 96 GPIO_ACTIVE_HIGH>;
+		irq-gpios = <&tlmm 25 GPIO_ACTIVE_HIGH>;
+		power-gpios = <&tlmm 88 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default", "sleep", "idle";
+		pinctrl-0 = <&etspi_drdypin_suspend &etspi_ldopin &etspi_sleeppin>;
+		pinctrl-1 = <&etspi_drdypin_suspend>;
+		pinctrl-2 = <&etspi_drdypin_active>;
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 
 		key-volume-up {
+			/* Hardware power button is broken on this unit; map Vol Up to KEY_POWER. */
 			label = "Volume Up";
 			gpios = <&tlmm 85 GPIO_ACTIVE_LOW>;
-			linux,code = <KEY_VOLUMEUP>;
+			linux,code = <KEY_POWER>;
 			wakeup-source;
 		};
 
@@ -782,9 +794,7 @@
 };
 
 &pm8953_resin {
-	/* Hardware power button is broken on this unit; map Vol Down to KEY_POWER. */
-	linux,code = <KEY_POWER>;
-	wakeup-source;
+	linux,code = <KEY_VOLUMEDOWN>;
 	status = "okay";
 };
 
@@ -908,6 +918,34 @@
 &tlmm {
 	/* TrustZone owns fingerprint SPI4 (BLSP1 QUP4, gpios 12-15); reading them resets the SoC. */
 	gpio-reserved-ranges = <12 4>;
+
+	etspi_drdypin_active: etspi-drdypin-active-state {
+		pins = "gpio25";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	etspi_drdypin_suspend: etspi-drdypin-suspend-state {
+		pins = "gpio25";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	etspi_ldopin: etspi-ldopin-state {
+		pins = "gpio88";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	etspi_sleeppin: etspi-sleeppin-state {
+		pins = "gpio96";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
 
 	accel_int_default: accel-int-default-state {
 		pins = "gpio42";
