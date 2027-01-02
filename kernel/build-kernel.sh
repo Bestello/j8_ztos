@@ -54,6 +54,30 @@ if ! grep -q 'MIC_CTRL_QUA_TLMM_DATA_EN' "$SRC/sound/soc/qcom/apq8016_sbc.c"; th
     patch -d "$SRC" -p1 < "$ROOT/kernel/apq8016-sbc-quat-mux.patch"
 fi
 
+# Overlay QSEECOM TEE driver + ELF64/cmnlib64/crypto-clock fixes (idempotent)
+if ! grep -q 'CONFIG_TEE_QSEECOM' "$SRC/drivers/tee/Makefile"; then
+    patch -d "$SRC" -p1 < "$ROOT/kernel/wrobelda-qseecom-tee.patch"
+fi
+if ! grep -q 'mdt_is_64bit' "$SRC/drivers/soc/qcom/mdt_loader.c"; then
+    patch -d "$SRC" -p1 < "$ROOT/kernel/qseecom-elf64-cmnlib64-clk.patch"
+fi
+
+# Overlay J8 ET516 secure fingerprint control driver & register in drivers/misc (idempotent)
+cp "$ROOT/kernel/et516-secure.c" "$SRC/drivers/misc/et516-secure.c"
+if ! grep -q 'config ET516_SECURE' "$SRC/drivers/misc/Kconfig"; then
+    sed -i '/^endmenu$/i \
+config ET516_SECURE\
+\ttristate "Egis ET516 secure fingerprint control driver (Galaxy J8)"\
+\tdepends on OF && GPIOLIB\
+\thelp\
+\t  Power, reset, and DRDY IRQ control node (/dev/esfp0) for the Egis\
+\t  ET516 sensor owned by Samsung dualfp TA over QSEECOM.\
+' "$SRC/drivers/misc/Kconfig"
+fi
+if ! grep -q 'et516-secure.o' "$SRC/drivers/misc/Makefile"; then
+    echo 'obj-$(CONFIG_ET516_SECURE)	+= et516-secure.o' >> "$SRC/drivers/misc/Makefile"
+fi
+
 # Overlay J8 DTS & register in qcom/Makefile (idempotent)
 cp "$ROOT/kernel/sdm450-samsung-j8y18lte.dts" "$SRC/arch/arm64/boot/dts/qcom/sdm450-samsung-j8y18lte.dts"
 if ! grep -q 'sdm450-samsung-j8y18lte.dtb' "$SRC/arch/arm64/boot/dts/qcom/Makefile"; then

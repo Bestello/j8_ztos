@@ -1,0 +1,435 @@
+--- a/drivers/soc/qcom/mdt_loader.c
++++ b/drivers/soc/qcom/mdt_loader.c
+@@ -19,18 +19,49 @@
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/mdt_loader.h>
+ 
++static bool mdt_is_64bit(const struct firmware *fw)
++{
++	return fw->size >= EI_NIDENT && fw->data[EI_CLASS] == ELFCLASS64;
++}
++
+ static bool mdt_header_valid(const struct firmware *fw)
+ {
+-	const struct elf32_hdr *ehdr;
+ 	size_t phend;
+ 	size_t shend;
+ 
+-	if (fw->size < sizeof(*ehdr))
++	if (fw->size < EI_NIDENT || memcmp(fw->data, ELFMAG, SELFMAG))
+ 		return false;
+ 
+-	ehdr = (struct elf32_hdr *)fw->data;
++	if (mdt_is_64bit(fw)) {
++		const struct elf64_hdr *ehdr = (struct elf64_hdr *)fw->data;
++
++		if (fw->size < sizeof(*ehdr))
++			return false;
++
++		if (ehdr->e_phentsize != sizeof(struct elf64_phdr))
++			return false;
++
++		phend = size_add(size_mul(sizeof(struct elf64_phdr), ehdr->e_phnum),
++				 ehdr->e_phoff);
++		if (phend > fw->size)
++			return false;
++
++		if (ehdr->e_shentsize || ehdr->e_shnum) {
++			if (ehdr->e_shentsize != sizeof(struct elf64_shdr))
++				return false;
++
++			shend = size_add(size_mul(sizeof(struct elf64_shdr), ehdr->e_shnum),
++					 ehdr->e_shoff);
++			if (shend > fw->size)
++				return false;
++		}
++
++		return true;
++	}
++
++	const struct elf32_hdr *ehdr = (struct elf32_hdr *)fw->data;
+ 
+-	if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG))
++	if (fw->size < sizeof(*ehdr))
+ 		return false;
+ 
+ 	if (ehdr->e_phentsize != sizeof(struct elf32_phdr))
+@@ -80,11 +111,36 @@
+ 	return true;
+ }
+ 
+-static ssize_t mdt_load_split_segment(void *ptr, const struct elf32_phdr *phdrs,
+-				      unsigned int segment, const char *fw_name,
+-				      struct device *dev)
++static unsigned int mdt_phnum(const struct firmware *fw)
++{
++	if (mdt_is_64bit(fw))
++		return ((const struct elf64_hdr *)fw->data)->e_phnum;
++	return ((const struct elf32_hdr *)fw->data)->e_phnum;
++}
++
++static void mdt_phdr_range(const struct firmware *fw, unsigned int i,
++			   u64 *offset, u64 *filesz)
++{
++	if (mdt_is_64bit(fw)) {
++		const struct elf64_hdr *ehdr = (const struct elf64_hdr *)fw->data;
++		const struct elf64_phdr *phdrs = (const void *)(fw->data + ehdr->e_phoff);
++
++		*offset = phdrs[i].p_offset;
++		*filesz = phdrs[i].p_filesz;
++		return;
++	}
++
++	const struct elf32_hdr *ehdr = (const struct elf32_hdr *)fw->data;
++	const struct elf32_phdr *phdrs = (const void *)(fw->data + ehdr->e_phoff);
++
++	*offset = phdrs[i].p_offset;
++	*filesz = phdrs[i].p_filesz;
++}
++
++static ssize_t mdt_load_split_segment_sz(void *ptr, size_t filesz,
++					 unsigned int segment, const char *fw_name,
++					 struct device *dev)
+ {
+-	const struct elf32_phdr *phdr = &phdrs[segment];
+ 	const struct firmware *seg_fw;
+ 	ssize_t ret;
+ 
+@@ -97,13 +153,13 @@
+ 
+ 	sprintf(seg_name + strlen(fw_name) - 3, "b%02d", segment);
+ 	ret = request_firmware_into_buf(&seg_fw, seg_name, dev,
+-					ptr, phdr->p_filesz);
++					ptr, filesz);
+ 	if (ret) {
+ 		dev_err(dev, "error %zd loading %s\n", ret, seg_name);
+ 		return ret;
+ 	}
+ 
+-	if (seg_fw->size != phdr->p_filesz) {
++	if (seg_fw->size != filesz) {
+ 		dev_err(dev,
+ 			"failed to load segment %d from truncated file %s\n",
+ 			segment, seg_name);
+@@ -115,6 +171,14 @@
+ 	return ret;
+ }
+ 
++static ssize_t mdt_load_split_segment(void *ptr, const struct elf32_phdr *phdrs,
++				      unsigned int segment, const char *fw_name,
++				      struct device *dev)
++{
++	return mdt_load_split_segment_sz(ptr, phdrs[segment].p_filesz,
++					 segment, fw_name, dev);
++}
++
+ /**
+  * qcom_mdt_get_size() - acquire size of the memory region needed to load mdt
+  * @fw:		firmware object for the mdt file
+@@ -155,26 +219,22 @@
+ 
+ static bool qcom_mdt_bins_are_split(const struct firmware *fw)
+ {
+-	const struct elf32_phdr *phdrs;
+-	const struct elf32_hdr *ehdr;
+-	uint64_t seg_start, seg_end;
+-	int i;
++	unsigned int phnum = mdt_phnum(fw);
++	u64 seg_start, seg_filesz, seg_end;
++	unsigned int i;
+ 
+-	ehdr = (struct elf32_hdr *)fw->data;
+-	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
+-
+-	for (i = 0; i < ehdr->e_phnum; i++) {
++	for (i = 0; i < phnum; i++) {
++		mdt_phdr_range(fw, i, &seg_start, &seg_filesz);
+ 		/*
+ 		 * The size of the MDT file is not padded to include any
+ 		 * zero-sized segments at the end. Ignore these, as they should
+ 		 * not affect the decision about image being split or not.
+ 		 */
+-		if (!phdrs[i].p_filesz)
++		if (!seg_filesz)
+ 			continue;
+ 
+-		seg_start = phdrs[i].p_offset;
+-		seg_end = phdrs[i].p_offset + phdrs[i].p_filesz;
+-		if (seg_start > fw->size || seg_end > fw->size)
++		seg_end = seg_start + seg_filesz;
++		if (seg_end < seg_start || seg_start > fw->size || seg_end > fw->size)
+ 			return true;
+ 	}
+ 
+@@ -198,10 +258,9 @@
+  */
+ ssize_t qcom_mdt_get_image_size(const struct firmware *fw)
+ {
+-	const struct elf32_phdr *phdrs;
+-	const struct elf32_hdr *ehdr;
++	unsigned int phnum, i;
++	u64 seg_off, seg_filesz;
+ 	size_t size;
+-	int i;
+ 
+ 	if (!mdt_header_valid(fw))
+ 		return -EINVAL;
+@@ -210,19 +269,18 @@
+ 	if (!qcom_mdt_bins_are_split(fw))
+ 		return fw->size;
+ 
+-	ehdr = (struct elf32_hdr *)fw->data;
+-	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
+-
++	phnum = mdt_phnum(fw);
+ 	size = fw->size;
+ 
+-	for (i = 0; i < ehdr->e_phnum; i++) {
+-		if (!mdt_phdr_has_payload(&phdrs[i]))
++	for (i = 0; i < phnum; i++) {
++		mdt_phdr_range(fw, i, &seg_off, &seg_filesz);
++		if (!seg_filesz)
+ 			continue;
+ 
+-		if (size + phdrs[i].p_filesz < size)
++		if (seg_filesz > SIZE_MAX || size + (size_t)seg_filesz < size)
+ 			return -EINVAL;
+ 
+-		size += phdrs[i].p_filesz;
++		size += (size_t)seg_filesz;
+ 	}
+ 
+ 	return size;
+@@ -256,11 +314,10 @@
+ ssize_t qcom_mdt_read_image(struct device *dev, const struct firmware *fw,
+ 			    const char *fw_name, void *mem, size_t mem_size)
+ {
+-	const struct elf32_phdr *phdrs;
+-	const struct elf32_hdr *ehdr;
++	unsigned int phnum, i;
++	u64 seg_off, seg_filesz;
+ 	size_t off;
+ 	ssize_t ret;
+-	int i;
+ 
+ 	ret = qcom_mdt_get_image_size(fw);
+ 	if (ret < 0)
+@@ -274,19 +331,20 @@
+ 	if (!qcom_mdt_bins_are_split(fw))
+ 		return fw->size;
+ 
+-	ehdr = (struct elf32_hdr *)fw->data;
+-	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
++	phnum = mdt_phnum(fw);
+ 	off = fw->size;
+ 
+-	for (i = 0; i < ehdr->e_phnum; i++) {
+-		if (!mdt_phdr_has_payload(&phdrs[i]))
++	for (i = 0; i < phnum; i++) {
++		mdt_phdr_range(fw, i, &seg_off, &seg_filesz);
++		if (!seg_filesz)
+ 			continue;
+ 
+-		ret = mdt_load_split_segment(mem + off, phdrs, i, fw_name, dev);
++		ret = mdt_load_split_segment_sz(mem + off, (size_t)seg_filesz,
++						i, fw_name, dev);
+ 		if (ret)
+ 			return ret;
+ 
+-		off += phdrs[i].p_filesz;
++		off += (size_t)seg_filesz;
+ 	}
+ 
+ 	return off;
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -221,6 +221,8 @@
+ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
+ int qcom_scm_qseecom_app_load(void *img, size_t mdt_len, size_t img_len,
+ 			      u32 *app_id);
++int qcom_scm_qseecom_load_service_image(void *img, size_t mdt_len,
++					size_t img_len);
+ int qcom_scm_qseecom_app_shutdown(u32 app_id);
+ int qcom_scm_qseecom_listener_register(struct qcom_scm_qseecom_listener *listener);
+ int qcom_scm_qseecom_listener_unregister(struct qcom_scm_qseecom_listener *listener);
+@@ -239,6 +241,12 @@
+ {
+ 	return -EINVAL;
+ }
++
++static inline int qcom_scm_qseecom_load_service_image(void *img, size_t mdt_len,
++						      size_t img_len)
++{
++	return -EINVAL;
++}
+ 
+ static inline int qcom_scm_qseecom_app_shutdown(u32 app_id)
+ {
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -123,6 +123,7 @@
+ 	QSEECOM_TZ_CMD_APP_SEND			= 1,
+ 	QSEECOM_TZ_CMD_APP_SHUTDOWN		= 2,
+ 	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
++	QSEECOM_TZ_CMD_LOAD_SERV_IMAGE		= 7,
+ };
+ 
+ enum qcom_scm_qseecom_tz_cmd_listener {
+@@ -2292,12 +2293,18 @@
+ 	 * interleave two of them.
+ 	 */
+ 
++	status = qcom_scm_clk_enable();
++	if (status)
++		return status;
++
+ 	mutex_lock(&qcom_scm_qseecom_call_lock);
+ 	status = __qcom_scm_qseecom_call(desc, res);
+ 	if (!status)
+ 		status = qcom_scm_qseecom_service_listeners(res);
+ 	mutex_unlock(&qcom_scm_qseecom_call_lock);
+ 
++	qcom_scm_clk_disable();
++
+ 	dev_dbg(__scm->dev, "%s: owner=%x, svc=%x, cmd=%x, result=%lld, type=%llx, data=%llx\n",
+ 		__func__, desc->owner, desc->svc, desc->cmd, res->result,
+ 		res->resp_type, res->data);
+@@ -2557,15 +2564,18 @@
+ 		return -EINVAL;
+ 
+ 	desc.args[2] = img_phys;
++	dev_info(__scm->dev,
++		 "qseecom: app_load mdt=%zu img=%zu phys=%pa\n",
++		 mdt_len, img_len, &img_phys);
+ 
+ 	status = qcom_scm_qseecom_call(&desc, &res);
+ 	if (status)
+ 		return status;
+ 
+ 	if (res.result != QSEECOM_RESULT_SUCCESS) {
+-		dev_dbg(__scm->dev,
+-			"qseecom: app load rejected: result %llu, type %llu, data %llu\n",
+-			res.result, res.resp_type, res.data);
++		dev_info(__scm->dev,
++			 "qseecom: app load rejected: result %llu, type %llu, data %llu\n",
++			 res.result, res.resp_type, res.data);
+ 		return -EIO;
+ 	}
+ 
+@@ -2579,6 +2589,50 @@
+ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_load);
+ 
+ /**
++ * qcom_scm_qseecom_load_service_image() - Load a QSEE shared library (e.g. cmnlib64).
++ */
++int qcom_scm_qseecom_load_service_image(void *img, size_t mdt_len,
++					size_t img_len)
++{
++	struct qcom_scm_qseecom_resp res = {};
++	struct qcom_scm_desc desc = {};
++	phys_addr_t img_phys;
++	int status;
++
++	if (!img || !img_len || mdt_len > img_len)
++		return -EINVAL;
++
++	img_phys = qcom_tzmem_to_phys(img);
++	if (!img_phys)
++		return -EINVAL;
++
++	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
++	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
++	desc.cmd = QSEECOM_TZ_CMD_LOAD_SERV_IMAGE;
++	desc.arginfo = QCOM_SCM_ARGS(3);
++	desc.args[0] = mdt_len;
++	desc.args[1] = img_len;
++	desc.args[2] = img_phys;
++	dev_info(__scm->dev,
++		 "qseecom: load_service_image mdt=%zu img=%zu phys=%pa\n",
++		 mdt_len, img_len, &img_phys);
++
++	status = qcom_scm_qseecom_call(&desc, &res);
++	if (status)
++		return status;
++
++	if (res.result != QSEECOM_RESULT_SUCCESS) {
++		dev_info(__scm->dev,
++			 "qseecom: service image load rejected: result %llu, type %llu, data %llu\n",
++			 res.result, res.resp_type, res.data);
++		return -EIO;
++	}
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_load_service_image);
++
++/**
+  * qcom_scm_qseecom_app_shutdown() - Unload a QSEE application.
+  * @app_id: The ID of the application to unload.
+  *
+--- a/drivers/tee/qseecom/core.c
++++ b/drivers/tee/qseecom/core.c
+@@ -146,6 +146,7 @@
+ 	struct qcom_tzmem_pool *mempool;
+ 	struct qseecom_tee_supp supp;
+ 	struct mutex apps_lock;
++	bool cmnlib64_loaded;
+ 	u32 next_app_gen;
+ 	struct list_head apps;
+ };
+@@ -1495,6 +1496,55 @@
+ 		goto out_release;
+ 	}
+ 
++	/* On J8, APPSBL loads 32-bit cmnlib only; load cmnlib64 before any ELF64 TA. */
++	if (fw->size >= EI_NIDENT && fw->data[EI_CLASS] == ELFCLASS64 &&
++	    !qtee->cmnlib64_loaded && strcmp(app_name, "cmnlib64")) {
++		const struct firmware *lib_fw;
++		struct qcom_tzmem_pool *lib_pool;
++		struct qcom_tzmem_pool_config lib_cfg = {
++			.policy = QCOM_TZMEM_POLICY_STATIC,
++		};
++		ssize_t lib_len;
++		size_t lib_stage_len;
++		void *lib_stage, *lib_aligned;
++		phys_addr_t lp, la;
++		int lret;
++
++		lret = firmware_request_nowarn(&lib_fw, "cmnlib64.mdt", qtee->dev);
++		if (!lret) {
++			lib_len = qcom_mdt_get_image_size(lib_fw);
++			if (lib_len > 0 && lib_len <= QSEECOM_TEE_MAX_IMAGE) {
++				lib_stage_len = PAGE_ALIGN(lib_len) + QSEECOM_TEE_IMAGE_ALIGN;
++				lib_cfg.initial_size = lib_stage_len;
++				lib_cfg.max_size = lib_stage_len;
++				lib_pool = qcom_tzmem_pool_new(&lib_cfg);
++				if (!IS_ERR(lib_pool)) {
++					lib_stage = qcom_tzmem_alloc(lib_pool, lib_stage_len, GFP_KERNEL);
++					if (lib_stage) {
++						lp = qcom_tzmem_to_phys(lib_stage);
++						la = ALIGN(lp, QSEECOM_TEE_IMAGE_ALIGN);
++						lib_aligned = lib_stage + (la - lp);
++						if (qcom_mdt_read_image(qtee->dev, lib_fw, "cmnlib64.mdt",
++									lib_aligned, lib_len) >= 0) {
++							lret = qcom_scm_qseecom_load_service_image(lib_aligned,
++												   lib_fw->size,
++												   lib_len);
++							if (!lret) {
++								qtee->cmnlib64_loaded = true;
++								dev_info(qtee->dev, "loaded service image 'cmnlib64'\n");
++							} else {
++								dev_warn(qtee->dev, "cmnlib64 load failed: %d\n", lret);
++							}
++						}
++						qcom_tzmem_free(lib_stage);
++					}
++					qcom_tzmem_pool_free(lib_pool);
++				}
++			}
++			release_firmware(lib_fw);
++		}
++	}
++
+ 	img_len = len;
+ 
+ 	/*

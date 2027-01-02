@@ -1,0 +1,14 @@
+[Unit]
+Description=ET516 fingerprint daemon (nav gestures, touch-to-wake, identify) for SM-J810G (j8y18lte)
+After=local-fs.target systemd-udevd.service
+ConditionPathExists=/dev/esfp0
+ConditionPathExists=/dev/tee0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/j8-fingerprintd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

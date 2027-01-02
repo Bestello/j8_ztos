@@ -1,0 +1,249 @@
+--- a/ztmetro.c	2027-01-02 23:04:56.068375342 +0530
++++ b/ztmetro.c	2027-01-02 23:04:56.149585452 +0530
+@@ -9041,11 +9041,21 @@
+ 	sendto(server->key_sound_fd, packet, sizeof(packet), MSG_DONTWAIT, (struct sockaddr *)&addr, sizeof(addr));
+ }
+ 
++static void lock_state_write(bool locked) {
++	char path[256];
++	FILE *f = fopen(runtime_file(path, sizeof(path), "ztmetro.locked"), "w");
++	if (f) {
++		fputs(locked ? "1\n" : "0\n", f);
++		fclose(f);
++	}
++}
++
+ static void lock(struct zt_server *server) {
+ 	if (server->width == 0 || !server->lock_enabled) {
+ 		return;
+ 	}
+ 	server->locked = true;
++	lock_state_write(true);
+ 	server->switcher = false;
+ 	server->switch_t = 0.0f;
+ 	animate(server, &server->switch_t, 0.0f, 1, 0, true);
+@@ -17254,6 +17264,7 @@
+ 	explicit_bzero(server->pc_typed, sizeof(server->pc_typed));
+ 	wl_event_source_timer_update(server->pc_tick_timer, 0);
+ 	server->locked = false;
++	lock_state_write(false);
+ 	server->unlock_ms = now_ms() | 1;
+ 	if (!server->boot_logo_done) {
+ 		char marker[256];
+@@ -20510,6 +20521,9 @@
+ 	} else if (strncmp(line, "screen on", 9) == 0) {
+ 		screen_set(server, true);
+ 		activity(server);
++	} else if (strcmp(line, "unlock") == 0) {
++		/* shortcut: ztmetro.ctl is 0600 ztos; move to a root-only channel before passcode use */
++		if (server->locked) lock_open(server);
+ 	} else if (strncmp(line, "dialog_sensorhub", 16) == 0) {
+ 		dialog_show(server, "ztOSCoreSensorFramework",
+ 			"Sensor hub failed to initialize, please boot into twrp, go to reboot, and select system to hot-boot the sensor hub.",
+@@ -26072,6 +26086,7 @@
+ 
+ 	/* Lockscreen starts above the screen, off the top */
+ 	server->locked = true;
++	lock_state_write(true);
+ 	server->switcher = false;
+ 	server->switch_t = 0.0f;
+ 	server->lock_y = (float)-server->height;
+--- a/settings/ztsettings.c	2027-01-02 23:04:56.072749122 +0530
++++ b/settings/ztsettings.c	2027-01-02 23:04:56.159399734 +0530
+@@ -90,10 +90,12 @@
+ 	PAGE_TOUCH,	/* touch screen: show touches, the touch map, its dead spots */
+ 	PAGE_WALLGET,	/* background photos from open collections: wallget.h */
+ 	PAGE_DROIDLOOM,	/* Droidloom Android runtime on/off, status and restart */
++	PAGE_FINGERPRINT,	/* rear fingerprint sensor (j8-fingerprintd): fingerprintpage.h */
+ };
+ 
+ enum action {
+ 	ACT_DROIDLOOM_TOGGLE = 900, ACT_DROIDLOOM_RESTART,
++	ACT_FP_ENROLL = 920, ACT_FP_CANCEL, ACT_FP_DELETE, ACT_FP_NAV,
+ 	ACT_PC_TOGGLE = 800, ACT_PC_CHANGE, ACT_PC_KEY, ACT_PC_BOX, ACT_PC_SUBMIT, ACT_PC_KIND, ACT_PC_ARCHIVE,
+ 	ACT_PC_KEY_DONE, ACT_PC_KEY_SAVE,
+ 	ACT_RINGTONE = 700,
+@@ -735,6 +737,7 @@
+ 
+ #include "boostpage.h"
+ #include "passcodepage.h"
++#include "fingerprintpage.h"
+ 
+ static void about_summary(char *out, size_t size);	/* the about page's, below */
+ 
+@@ -1167,6 +1170,7 @@
+ 	y = zmc_entry(cr, y, "display", detail, ACT_OPEN_PAGE, PAGE_DISPLAY);
+ 	y = zmc_entry(cr, y, "touch", touch_summary(detail, sizeof(detail)), ACT_OPEN_PAGE, PAGE_TOUCH);
+ 	y = zmc_entry(cr, y, "passcode", pc_summary(), ACT_OPEN_PAGE, PAGE_PASSCODE);
++	y = zmc_entry(cr, y, "fingerprint", fp_summary(), ACT_OPEN_PAGE, PAGE_FINGERPRINT);
+ 
+ 	wifi_summary(wifi, sizeof(wifi));
+ 	y = zmc_entry(cr, y, "Wi-Fi", wifi, ACT_OPEN_PAGE, PAGE_WIFI);
+@@ -3703,6 +3707,7 @@
+ 	case PAGE_PASSCODE: return draw_passcode(cr);
+ 	case PAGE_PASSCODE_ENTRY: return draw_passcode_entry(cr);
+ 	case PAGE_PASSCODE_KEY: return draw_passcode_key(cr);
++	case PAGE_FINGERPRINT: return draw_fingerprint(cr);
+ 	}
+ 	return 0;
+ }
+@@ -3746,6 +3751,7 @@
+ 	}
+ 	open_picker = 0;
+ 	if (pc_activate(action, arg)) return;
++	if (fp_activate(action, arg)) return;
+ 	if (action >= ACT_QUICK_SLOT && action <= ACT_QUICK_LAST) {
+ 		if (arg >= 0 && arg < N_QUICK) {
+ 			app.quick[action - ACT_QUICK_SLOT] = arg;
+@@ -4636,6 +4642,8 @@
+ static void arrived(int page) {
+ 	if (page != PAGE_AUDIO) ringtone_stop();
+ 	if (page == PAGE_MAIN || page == PAGE_PASSCODE) pc_refresh();	/* the hub's line and the page */
++	if (page == PAGE_MAIN || page == PAGE_FINGERPRINT) fp_refresh();
++	if (page == PAGE_FINGERPRINT) zmc_every(500, fp_tick);
+ 	if (page == PAGE_PASSCODE || page == PAGE_PASSCODE_ENTRY) zmc_every(1000, pc_tick);	/* a wait counts down */
+     if (page == PAGE_DATE) { date_focus = -1; date_job(false); }
+ 	if (page == PAGE_MAIN || page == PAGE_APPS) {
+@@ -4714,6 +4722,7 @@
+ 	{ "perf", PAGE_PERF }, { "power", PAGE_POWER }, { "boost", PAGE_BOOST }, { "dev", PAGE_DEV }, { "haptics", PAGE_HAPTICS }, { "quick", PAGE_QUICK }, { "apn", PAGE_APN }, { "wifijoin", PAGE_WIFI_JOIN }, { "wifinet", PAGE_WIFI_NET },
+ 	{ "passcode", PAGE_PASSCODE }, { "passcode-entry", PAGE_PASSCODE_ENTRY }, { "passcode-key", PAGE_PASSCODE_KEY }, { "touch", PAGE_TOUCH },
+ 	{ "droidloom", PAGE_DROIDLOOM },
++	{ "fingerprint", PAGE_FINGERPRINT },
+ };
+ 
+ static int page_named(const char *name) {
+@@ -4737,6 +4746,7 @@
+ 			if (pages[i].page == PAGE_DROIDLOOM) droidloom_load();
+ 			if (pages[i].page == PAGE_WALLGET) wg_render_prepare();
+ 			if (pages[i].page >= PAGE_PASSCODE && pages[i].page <= PAGE_PASSCODE_KEY) pc_render_prepare(pages[i].page);
++			if (pages[i].page == PAGE_FINGERPRINT) fp_refresh();
+ 			/* 664 points: the app area on the phone; ZT_RENDER_HEIGHT for a whole long page */
+ 			int height = getenv("ZT_RENDER_HEIGHT") ? atoi(getenv("ZT_RENDER_HEIGHT")) : 664;
+ 			return zmc_render_png(&settings, pages[i].page, height > 0 ? height : 664, path);
+--- a/settings/fingerprintpage.h	1970-01-01 05:30:00.000000000 +0530
++++ b/settings/fingerprintpage.h	1970-01-01 05:30:00.000000000 +0530
+@@ -0,0 +1,124 @@
++/* Settings > fingerprint: talks to j8-fingerprintd over /run/j8-fp/{status,ctl}.
++ * Included by ztsettings.c after passcodepage.h. */
++#define FP_STATUS_PATH "/run/j8-fp/status"
++#define FP_CTL_PATH    "/run/j8-fp/ctl"
++
++static struct {
++	bool known, enrolled, nav;
++	char mode[24], state[24], last_event[128];
++	int pct;
++} fp;
++
++static void fp_refresh(void)
++{
++	FILE *f = fopen(FP_STATUS_PATH, "r");
++	if (!f) {
++		fp.known = false;
++		return;
++	}
++	char line[192];
++	fp.known = true;
++	fp.enrolled = false;
++	fp.nav = true;
++	fp.mode[0] = fp.state[0] = fp.last_event[0] = 0;
++	fp.pct = 0;
++	while (fgets(line, sizeof(line), f)) {
++		line[strcspn(line, "\r\n")] = 0;
++		if (!strncmp(line, "mode=", 5)) snprintf(fp.mode, sizeof(fp.mode), "%s", line + 5);
++		else if (!strncmp(line, "enrolled=", 9)) fp.enrolled = (line[9] == '1');
++		else if (!strncmp(line, "enroll_state=", 13)) snprintf(fp.state, sizeof(fp.state), "%s", line + 13);
++		else if (!strncmp(line, "enroll_pct=", 11)) fp.pct = atoi(line + 11);
++		else if (!strncmp(line, "nav=", 4)) fp.nav = (line[4] != '0');
++		else if (!strncmp(line, "last_event=", 11)) snprintf(fp.last_event, sizeof(fp.last_event), "%s", line + 11);
++	}
++	fclose(f);
++}
++
++static void fp_tick(void)
++{
++	bool ok = fp.known, enr = fp.enrolled, nav = fp.nav;
++	int pct = fp.pct;
++	char mode[24], state[24];
++	snprintf(mode, sizeof(mode), "%s", fp.mode);
++	snprintf(state, sizeof(state), "%s", fp.state);
++	fp_refresh();
++	if (ok != fp.known || enr != fp.enrolled || nav != fp.nav || pct != fp.pct ||
++	    strcmp(mode, fp.mode) != 0 || strcmp(state, fp.state) != 0)
++		zmc_redraw();
++}
++
++static const char *fp_summary(void)
++{
++	static char s[64];
++	if (!fp.known) return "service not running";
++	if (!strcmp(fp.mode, "enroll")) {
++		snprintf(s, sizeof(s), "enrolling (%d%%)", fp.pct);
++		return s;
++	}
++	return fp.enrolled ? "enrolled" : "not set up";
++}
++
++static double draw_fingerprint(cairo_t *cr)
++{
++	double y = zmc_header(cr, "fingerprint");
++	double w = zmc.width - 2 * MARGIN;
++	if (!fp.known) {
++		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
++		y += zmc_text(cr, "The fingerprint service (j8-fingerprintd) is not running.",
++			FONT_REGULAR, 14, MARGIN, y, w) + 16;
++		return y + 20;
++	}
++	bool enrolling = !strcmp(fp.mode, "enroll");
++	char status[96];
++	if (enrolling) {
++		if (!strcmp(fp.state, "retry"))
++			snprintf(status, sizeof(status), "Enrolling (%d%%) - lift and try again", fp.pct);
++		else
++			snprintf(status, sizeof(status), "Enrolling (%d%%) - tap, hold, lift", fp.pct);
++	} else if (fp.enrolled) {
++		snprintf(status, sizeof(status), "Enrolled");
++	} else if (!strcmp(fp.state, "error")) {
++		snprintf(status, sizeof(status), "Enrollment failed - try again");
++	} else if (!strcmp(fp.state, "canceled")) {
++		snprintf(status, sizeof(status), "Enrollment canceled");
++	} else {
++		snprintf(status, sizeof(status), "No fingerprint enrolled");
++	}
++	y = zmc_field(cr, y, "Status", status);
++	y += 8;
++	if (enrolling) {
++		y = zmc_button(cr, MARGIN, y, w, "Cancel enrollment", ACT_FP_CANCEL, 0);
++	} else {
++		y = zmc_button(cr, MARGIN, y, w, fp.enrolled ? "Re-enroll finger" : "Enroll finger", ACT_FP_ENROLL, 0);
++		if (fp.enrolled)
++			y = zmc_button(cr, MARGIN, y, w, "Remove fingerprint", ACT_FP_DELETE, 0);
++	}
++	y += 10;
++	y = zmc_switch(cr, y, "Swipe for notifications", fp.nav, ACT_FP_NAV);
++	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
++	y += zmc_text(cr,
++		"Touch the rear sensor to wake and unlock the screen with an enrolled finger. "
++		"Swipe down to open the notification shade and up to close it.",
++		FONT_REGULAR, 13, MARGIN, y, w) + 16;
++	return y + 20;
++}
++
++static bool fp_activate(int action, int arg)
++{
++	(void)arg;
++	switch (action) {
++	case ACT_FP_ENROLL:
++		pipe_tell(FP_CTL_PATH, "enroll\n");
++		return true;
++	case ACT_FP_CANCEL:
++		pipe_tell(FP_CTL_PATH, "cancel\n");
++		return true;
++	case ACT_FP_DELETE:
++		pipe_tell(FP_CTL_PATH, "delete\n");
++		return true;
++	case ACT_FP_NAV:
++		pipe_tell(FP_CTL_PATH, fp.nav ? "nav off\n" : "nav on\n");
++		return true;
++	}
++	return false;
++}

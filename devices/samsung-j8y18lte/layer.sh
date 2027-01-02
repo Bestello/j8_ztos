@@ -9,7 +9,7 @@ cp -a "$DEVSRC/vendor/ztos/." "$R/vendor/ztos/"
 
 cp -a "$DEVSRC/overlay/." "$R/"
 chown -R 0:0 "$R/vendor" "$R/etc/systemd" "$R/etc/NetworkManager" "$R/etc/wireplumber" \
-	"$R/etc/ztoscoru" "$R/etc/skel" "$R/usr/local/sbin" "$R/usr/share/alsa/ucm2" "$R/etc/fstab" "$R/etc/ztos" "$R/etc/sudoers.d"
+	"$R/etc/ztoscoru" "$R/etc/skel" "$R/etc/sysctl.d" "$R/usr/local/sbin" "$R/usr/share/alsa/ucm2" "$R/etc/fstab" "$R/etc/ztos" "$R/etc/sudoers.d"
 chmod 750 "$R/etc/sudoers.d"
 chmod 755 "$R/usr/local/sbin/zboot-usb-gadget" "$R/usr/local/sbin/j8-modem-bridge" "$R/usr/local/sbin/j8-waked" "$R/usr/local/sbin/j8-sleepd" "$R/usr/local/sbin/j8-sensord"
 chmod 644 "$R/etc/systemd/system/zboot-usb-gadget.service" \
@@ -17,6 +17,8 @@ chmod 644 "$R/etc/systemd/system/zboot-usb-gadget.service" \
 	"$R/etc/systemd/system/j8-waked.service" \
 	"$R/etc/systemd/system/j8-sleepd.service" \
 	"$R/etc/systemd/system/j8-sensord.service" \
+	"$R/etc/systemd/system/j8-fingerprintd.service" \
+	"$R/etc/sysctl.d/90-j8-rcu-panic.conf" \
 	"$R/etc/systemd/network/10-zboot-usb.network" \
 	"$R/etc/NetworkManager/conf.d/10-zboot.conf" \
 	"$R/etc/NetworkManager/conf.d/20-wifi-powersave.conf"
@@ -68,6 +70,33 @@ if [ -f "$DEVSRC/ztcamera-libcamera.patch" ] && [ -f "$R/usr/src/ztmetro/camera/
 	fi
 fi
 
+# Apply J8 fingerprint unlock + Settings > fingerprint patch to /usr/src/ztmetro and rebuild.
+if [ -f "$DEVSRC/ztmetro-fp-unlock.patch" ] && [ -f "$R/usr/src/ztmetro/ztmetro.c" ]; then
+	if [ ! -f "$R/usr/src/ztmetro/settings/fingerprintpage.h" ]; then
+		step "patching and rebuilding ztmetro and ztsettings for fingerprint"
+		cp "$DEVSRC/ztmetro-fp-unlock.patch" "$R/tmp/ztmetro-fp-unlock.patch"
+		ch sh -c 'set -e; cd /usr/src/ztmetro && patch -p1 < /tmp/ztmetro-fp-unlock.patch && make ztmetro settings/ztsettings && install -m 0755 ztmetro /usr/local/bin/ztmetro && install -m 0755 settings/ztsettings /usr/local/bin/ztsettings && rm -f ztmetro settings/ztsettings'
+		rm -f "$R/tmp/ztmetro-fp-unlock.patch"
+	fi
+fi
+
+# Build and install qsee-supplicant, qsee-app-loader, and j8-fingerprintd.
+if [ -f "$DEVSRC/j8-fingerprintd.c" ]; then
+	step "building j8-fingerprintd"
+	cp "$DEVSRC/j8-fingerprintd.c" "$R/tmp/j8-fingerprintd.c"
+	ch sh -c 'set -e; gcc -O2 -Wall -Wextra -o /usr/local/sbin/j8-fingerprintd /tmp/j8-fingerprintd.c && chmod 0755 /usr/local/sbin/j8-fingerprintd'
+	rm -f "$R/tmp/j8-fingerprintd.c"
+fi
+if [ -d "$DEVROOT/out/sources/qsee-supplicant" ]; then
+	step "building qsee-supplicant and qsee-app-loader"
+	rm -rf "$R/tmp/qsee-supplicant"
+	cp -a "$DEVROOT/out/sources/qsee-supplicant" "$R/tmp/qsee-supplicant"
+	ch sh -c 'set -e; make -C /tmp/qsee-supplicant qsee-supplicant qsee-app-loader && install -m 0755 /tmp/qsee-supplicant/qsee-supplicant /tmp/qsee-supplicant/qsee-app-loader /usr/local/sbin/'
+	rm -rf "$R/tmp/qsee-supplicant"
+else
+	echo "NOTE: out/sources/qsee-supplicant missing — run scripts/fetch-mainline-sources.sh before building rootfs for fingerprint support" >&2
+fi
+
 # Install locally built patched ipa_soft_simple.so (from libcamera-j8y18lte-helpers.patch).
 # Rebuild against Arch libcamera (v0.7.2): apply libcamera-j8y18lte-helpers.patch,
 # build with meson/ninja (-Dpipelines=simple -Dipas=simple), and copy ipa_soft_simple.so to out/camera/.
@@ -92,4 +121,4 @@ install -Dm755 /dev/stdin "$R/usr/local/bin/angelfish" <<'WRAP'
 exec env FD_MESA_DEBUG=sysmem /usr/bin/angelfish "$@"
 WRAP
 
-DEVICE_UNITS="zboot-usb-gadget systemd-networkd systemd-timesyncd bluetooth rmtfs ModemManager j8-modem-bridge j8-waked j8-sleepd j8-sensord"
+DEVICE_UNITS="zboot-usb-gadget systemd-networkd systemd-timesyncd bluetooth rmtfs ModemManager j8-modem-bridge j8-waked j8-sleepd j8-sensord j8-fingerprintd"

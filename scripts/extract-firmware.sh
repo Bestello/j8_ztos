@@ -43,14 +43,21 @@ if [ ! -f "$TMP/NON-HLOS.bin" ]; then
     lz4 -df "$TMP/NON-HLOS.bin.lz4" "$TMP/NON-HLOS.bin"
 fi
 
-echo "Extracting GPU/Venus/WCNSS blobs from NON-HLOS.bin..."
+echo "Extracting GPU/Venus/WCNSS/QSEE TA blobs from NON-HLOS.bin..."
 rm -rf "$TMP/nonhlos-fs"
 7z x -y -o"$TMP/nonhlos-fs" "$TMP/NON-HLOS.bin" \
-    "image/a506_zap.*" "image/venus.*" "image/wcnss.*" >/dev/null || true
+    "image/a506_zap.*" "image/venus.*" "image/wcnss.*" \
+    "image/cmnlib64.*" "image/dualfp.*" "image/authhat.*" "image/skeymast.*" >/dev/null || true
 
 for pat in 'a506_zap.*' 'venus.*' 'wcnss.*'; do
     for f in "$TMP/nonhlos-fs/image"/$pat; do
         [ -f "$f" ] && cp -f "$f" "$FW/"
+    done
+done
+# qcom_qseecom_tee loads TrustZone apps directly from /usr/lib/firmware/.
+for pat in 'cmnlib64.*' 'dualfp.*' 'authhat.*' 'skeymast.*'; do
+    for f in "$TMP/nonhlos-fs/image"/$pat; do
+        [ -f "$f" ] && cp -f "$f" "$FW_ROOT/"
     done
 done
 
@@ -123,5 +130,6 @@ fi
 echo "=== Extracted firmware summary ==="
 echo "Device dir ($FW): $(ls -1 "$FW" | wc -l) files"
 ls -1 "$FW" | grep -E 'a506|a530|adsp|mba|modem|venus|wcnss|WCNSS|qdsp' | tr '\n' ' '; echo
+ls -1 "$FW_ROOT" | grep -E '^(cmnlib64|dualfp|authhat|skeymast)\.' | tr '\n' ' '; echo
 ls -lh "$FW_ROOT/wlan/prima/" 2>/dev/null || true
 ls -lh "$FW_ROOT/Tfa9896.cnt" 2>/dev/null || true
