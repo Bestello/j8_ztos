@@ -73,6 +73,7 @@ struct shm_buf {
 static volatile sig_atomic_t stop_req;
 static pid_t supp_pid = -1, load_pid = -1;
 static struct shm_buf ctrl_in, ctrl_out;
+static struct shm_buf id_ireq, id_irsp, id_dreq, id_drsp, id_freq, id_frsp;
 static char last_event[128] = "none";
 static char enroll_state[24] = "idle";
 static int enroll_pct;
@@ -455,7 +456,7 @@ static int ta_prepare(int fd, uint32_t sid, int fp)
 			fp_op(fp, FP_SENSOR_RESET, 0, 0, 0);
 			usleep(20000);
 		} else if (oo == 0x09 || oo == 0x3e) {
-			ta_ctrl(fd, sid, 0x53, 0, NULL, NULL, NULL, NULL);
+			/* libbauthtzcommon.so skips 0x53/0x54 without calling dualfp. */
 		} else if (oo == 0x3f) {
 			op = 0x44;
 			continue;
@@ -600,14 +601,15 @@ static void save_template(uint8_t *tmpl, size_t *tlen, struct timespec *mtime,
 	fflush(stdout);
 }
 
-static void id_finalize(int tee_fd, uint32_t sid, uint8_t *freq, uint8_t *frsp)
+static void id_finalize(int tee_fd, uint32_t sid)
 {
+	uint8_t *freq = id_freq.ptr, *frsp = id_frsp.ptr;
 	for (int t = 0; t < 40 && !stop_req; t++) {
 		memset(freq, 0, 0x40);
-		memset(frsp, 0, 0xa040);
+		memset(frsp, 0, 0x20);
 		((uint32_t *)freq)[0] = 0x07;
 		((uint32_t *)freq)[2] = 1;
-		int rc = ta_invoke(tee_fd, sid, freq, 0x40, frsp, 0xa040);
+		int rc = ta_invoke_shm(tee_fd, sid, &id_freq, 0x40, &id_frsp, 0xa040);
 		uint32_t *fw = (uint32_t *)frsp;
 		if (rc || fw[1] || fw[0] == 0)
 			break;
@@ -692,10 +694,15 @@ static int session_up(int *fp_out, int *tee_out, uint32_t *sid_out)
 		close(fp);
 		goto fail;
 	}
-	if (shm_create(tee, RLEN_CTRL, &ctrl_in) || shm_create(tee, SLEN_CTRL, &ctrl_out)) {
-		fprintf(stderr, "j8-fingerprintd: ctrl shm alloc failed\n");
-		shm_free(&ctrl_in);
-		shm_free(&ctrl_out);
+	if (shm_create(tee, RLEN_CTRL, &ctrl_in) || shm_create(tee, SLEN_CTRL, &ctrl_out) ||
+	    shm_create(tee, 0x3d9c0, &id_ireq)   || shm_create(tee, 0x1c0, &id_irsp) ||
+	    shm_create(tee, 0x40, &id_dreq)      || shm_create(tee, 0x474c0, &id_drsp) ||
+	    shm_create(tee, 0x40, &id_freq)      || shm_create(tee, 0xa040, &id_frsp)) {
+		fprintf(stderr, "j8-fingerprintd: shm alloc failed\n");
+		shm_free(&ctrl_in);  shm_free(&ctrl_out);
+		shm_free(&id_ireq);  shm_free(&id_irsp);
+		shm_free(&id_dreq);  shm_free(&id_drsp);
+		shm_free(&id_freq);  shm_free(&id_frsp);
 		struct tee_ioctl_close_session_arg cs = { .session = sid };
 		ioctl(tee, TEE_IOC_CLOSE_SESSION, &cs);
 		close(tee);
@@ -722,8 +729,10 @@ fail:
 
 static void session_down(int *fp, int *tee, uint32_t *sid)
 {
-	shm_free(&ctrl_in);
-	shm_free(&ctrl_out);
+	shm_free(&ctrl_in);  shm_free(&ctrl_out);
+	shm_free(&id_ireq);  shm_free(&id_irsp);
+	shm_free(&id_dreq);  shm_free(&id_drsp);
+	shm_free(&id_freq);  shm_free(&id_frsp);
 	if (*tee >= 0) {
 		struct tee_ioctl_close_session_arg cs = { .session = *sid };
 		ioctl(*tee, TEE_IOC_CLOSE_SESSION, &cs);
@@ -773,11 +782,10 @@ static int wait_drdy(int fp, enum mode expected, size_t tlen, int check_capture)
 }
 
 static int run_identify_once(int fp, int tee, uint32_t sid,
-			     uint8_t *tmpl, size_t *tlen, struct timespec *mtime,
-			     uint8_t *ireq, uint8_t *irsp,
-			     uint8_t *dreq, uint8_t *drsp,
-			     uint8_t *freq, uint8_t *frsp)
+			     uint8_t *tmpl, size_t *tlen, struct timespec *mtime)
 {
+	uint8_t *ireq = id_ireq.ptr, *irsp = id_irsp.ptr;
+	uint8_t *dreq = id_dreq.ptr, *drsp = id_drsp.ptr;
 	int ok = 0;
 	for (int t = 0; t < 40 && !stop_req; t++) {
 		memset(ireq, 0, 0x3d9c0);
@@ -787,7 +795,7 @@ static int run_identify_once(int fp, int tee, uint32_t sid,
 		memcpy(ireq + 0x0c, "user1", 5);
 		memcpy(ireq + 0x10c, tmpl, *tlen);
 		*(uint32_t *)(ireq + 0x3d50c) = (uint32_t)*tlen;
-		int rc = ta_invoke(tee, sid, ireq, 0x3d9c0, irsp, 0x1c0);
+		int rc = ta_invoke_shm(tee, sid, &id_ireq, 0x3d9c0, &id_irsp, 0x1c0);
 		uint32_t *iw = (uint32_t *)irsp;
 		if (rc || iw[1]) {
 			fprintf(stderr, "j8-fingerprintd: Identify_Init err rc=%d err=%#x\n", rc, iw[1]);
@@ -807,20 +815,22 @@ static int run_identify_once(int fp, int tee, uint32_t sid,
 		if (!capturing && desired_mode(*tlen) != M_IDENTIFY)
 			break;
 		if (!children_alive()) {
-			id_finalize(tee, sid, freq, frsp);
+			id_finalize(tee, sid);
 			return -2;
 		}
+		/* Reuse persistent SHM; clear only header + upd_len slot instead of 292 KB per poll. */
 		memset(dreq, 0, 0x40);
-		memset(drsp, 0, 0x474c0);
+		memset(drsp, 0, 0x40);
+		*(uint32_t *)(drsp + 0x3d438) = 0;
 		((uint32_t *)dreq)[0] = 0x06;
 		((uint32_t *)dreq)[2] = 1;
-		int rc = ta_invoke(tee, sid, dreq, 0x40, drsp, 0x474c0);
+		int rc = ta_invoke_shm(tee, sid, &id_dreq, 0x40, &id_drsp, 0x474c0);
 		uint32_t *dw = (uint32_t *)drsp;
 		uint32_t upd_len = *(uint32_t *)(drsp + 0x3d438);
 
 		if (rc) {
 			fprintf(stderr, "j8-fingerprintd: Identify_Do rc=%d\n", rc);
-			id_finalize(tee, sid, freq, frsp);
+			id_finalize(tee, sid);
 			return -2;
 		}
 		if (dw[1]) {
@@ -858,7 +868,7 @@ static int run_identify_once(int fp, int tee, uint32_t sid,
 		if (dw[0] == 0x04) {
 			int pr = wait_drdy(fp, M_IDENTIFY, *tlen, capturing);
 			if (pr == -2) {
-				id_finalize(tee, sid, freq, frsp);
+				id_finalize(tee, sid);
 				return -2;
 			}
 			if (pr == -3)
@@ -869,7 +879,7 @@ static int run_identify_once(int fp, int tee, uint32_t sid,
 			usleep(dw[0] == 0x07 ? 100000 : 50000);
 		}
 	}
-	id_finalize(tee, sid, freq, frsp);
+	id_finalize(tee, sid);
 	return 0;
 }
 
@@ -1010,11 +1020,10 @@ int main(void)
 	load_nav_pref();
 	ctl_init();
 
-	uint8_t *ireq = calloc(1, 0x3d9c0),   *irsp = calloc(1, 0x1c0);
 	uint8_t *dreq = calloc(1, 0x40),      *drsp = calloc(1, 0x474c0);
 	uint8_t *freq = calloc(1, 0x40),      *frsp = calloc(1, 0xa040);
 	uint8_t *tmpl = calloc(1, TMPL_MAX);
-	if (!ireq || !irsp || !dreq || !drsp || !freq || !frsp || !tmpl) {
+	if (!dreq || !drsp || !freq || !frsp || !tmpl) {
 		fprintf(stderr, "j8-fingerprintd: oom\n");
 		return 1;
 	}
@@ -1156,7 +1165,7 @@ int main(void)
 				fp_op(fp, FP_SENSOR_RESET, 0, 0, 0);
 				usleep(20000);
 			} else if (oo == 0x09) {
-				ta_ctrl(tee, sid, 0x53, 0, NULL, NULL, NULL, NULL);
+				/* libbauthtzcommon.so skips 0x53/0x54 without calling dualfp. */
 			} else if (oo == 0x07) {
 				usleep(100000);
 			} else {
@@ -1168,8 +1177,7 @@ int main(void)
 			}
 			nav_iter++;
 		} else if (cur == M_IDENTIFY) {
-			int irc = run_identify_once(fp, tee, sid, tmpl, &tlen, &mtime,
-						    ireq, irsp, dreq, drsp, freq, frsp);
+			int irc = run_identify_once(fp, tee, sid, tmpl, &tlen, &mtime);
 			if (irc == -2) {
 				ret = 1;
 				break;
@@ -1198,7 +1206,6 @@ int main(void)
 		close(ufd);
 	}
 	write_status("stopped");
-	free(ireq); free(irsp);
 	free(dreq); free(drsp); free(freq); free(frsp); free(tmpl);
 	return ret;
 }
